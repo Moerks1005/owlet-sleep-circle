@@ -1,0 +1,76 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512">
+  <defs>
+    <radialGradient id="bg-glow" cx="50%" cy="42%" r="60%">
+      <stop offset="0%" stop-color="#18243a" />
+      <stop offset="100%" stop-color="#0e1522" />
+    </radialGradient>
+    <linearGradient id="moon-grad" x1="25%" y1="15%" x2="80%" y2="85%">
+      <stop offset="0%" stop-color="#fde68a" />
+      <stop offset="55%" stop-color="#fbbf24" />
+      <stop offset="100%" stop-color="#f59e0b" />
+    </linearGradient>
+    <linearGradient id="deep-arc" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#3182ce" />
+      <stop offset="100%" stop-color="#2b6cb0" />
+    </linearGradient>
+    <linearGradient id="light-arc" x1="0%" y1="100%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#38a3a5" />
+      <stop offset="100%" stop-color="#4fd1c5" />
+    </linearGradient>
+  </defs>
+
+  <!-- Rounded midnight canvas -->
+  <rect width="512" height="512" rx="112" fill="url(#bg-glow)" />
+
+  <!-- Subtle outer track -->
+  <circle cx="256" cy="256" r="168" fill="none" stroke="#1e2c44" stroke-width="34" />
+
+  <!-- Deep sleep arc (top-right to bottom-right) -->
+  <path
+    d="M 256 88 A 168 168 0 0 1 401.5 340"
+    fill="none"
+    stroke="url(#deep-arc)"
+    stroke-width="34"
+    stroke-linecap="round"
+  />
+
+  <!-- Light sleep arc (bottom-left to top-left) -->
+  <path
+    d="M 190 410 A 168 168 0 0 1 118 158"
+    fill="none"
+    stroke="url(#light-arc)"
+    stroke-width="34"
+    stroke-linecap="round"
+  />
+
+  <!-- Second deep sleep arc (top-left approaching midnight) -->
+  <path
+    d="M 150 126 A 168 168 0 0 1 226 91"
+    fill="none"
+    stroke="url(#deep-arc)"
+    stroke-width="34"
+    stroke-linecap="round"
+  />
+
+  <!-- Warm amber wake-up segment & marker pin at bottom-right -->
+  <path
+    d="M 372 377 A 168 168 0 0 1 236 423"
+    fill="none"
+    stroke="#f59e0b"
+    stroke-width="34"
+    stroke-linecap="round"
+  />
+  <circle cx="384" cy="364" r="16" fill="#0e1522" stroke="#fbbf24" stroke-width="6" />
+
+  <!-- Warm crescent moon in center -->
+  <path
+    d="M 278 176
+       A 82 82 0 1 0 338 296
+       A 64 64 0 1 1 278 176 Z"
+    fill="url(#moon-grad)"
+  />
+
+  <!-- Two subtle stars -->
+  <circle cx="312" cy="202" r="6" fill="#fde68a" opacity="0.9" />
+  <circle cx="336" cy="232" r="4" fill="#fde68a" opacity="0.65" />
+</svg>

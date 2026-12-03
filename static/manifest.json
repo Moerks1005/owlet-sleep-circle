@@ -1,0 +1,21 @@
+{
+  "name": "Owlet Schlafkreis",
+  "short_name": "Schlafkreis",
+  "description": "Schlafübersicht, Wachphasen und Live-Vitalwerte für die Owlet Dream Sock",
+  "lang": "de",
+  "start_url": "./",
+  "scope": "./",
+  "display": "standalone",
+  "orientation": "any",
+  "theme_color": "#0e1522",
+  "background_color": "#0e1522",
+  "categories": ["health", "lifestyle", "utilities"],
+  "icons": [
+    {
+      "src": "./icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ]
+}

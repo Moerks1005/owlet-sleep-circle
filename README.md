@@ -1,0 +1,97 @@
+# Owlet Schlafkreis
+
+**Owlet Schlafkreis** ist eine lokale, übersichtliche Web-App für Eltern, die den Schlafverlauf ihres Babys als ruhige, sofort ablesbare Schlafuhr darstellt – optimiert für ein **Samsung Galaxy Tab S6 Lite (2022)** im 24/7-Heimbetrieb und den Zugriff vom Smartphone im selben WLAN.
+
+## Überblick
+
+- **18:00–09:00 Nachtkreis:** Die gesamte Nacht auf einen Blick als 15-Stunden-Kreisdiagramm.
+- **24h-Ansicht:** Vollständiger Tages- und Nachtüberblick inklusive Tagschläfchen.
+- **Wachphasen-Erkennung:** Markiert Wachphasen und Unterbrechungen automatisch und zählt Dauer sowie Häufigkeit.
+- **Live-Werte:** Aktueller Schlafstatus, Herzfrequenz, Sauerstoffsättigung und Verbindungsstatus.
+- **Demo-Modus:** Sofort einsatzbereit mit realistischen Beispieldaten – ganz ohne Owlet-Zugangsdaten zum Ausprobieren.
+
+> **Wichtiger Sicherheitshinweis**
+> Die originale **Owlet-Basisstation** bleibt zu **100 % autark** und ist weiterhin das **einzige primäre Alarmsystem**. *Owlet Schlafkreis* liest lediglich Daten für die visuelle Schlafübersicht aus und ersetzt **keine** medizinische Überwachung und **keine** akustischen/optischen Alarme der Basisstation.
+
+---
+
+## Schritt-für-Schritt-Anleitung für das Samsung Galaxy Tab S6 Lite (2022)
+
+### 1. Samsung-Einstellungen für den 24/7-Betrieb vorbereiten
+
+Damit Android die App über Nacht nicht beendet und der Akku geschont wird:
+
+1. **Akkuschutz auf 80 % aktivieren:**
+   *Einstellungen → Akku → Akkuschutz → Maximal (80 %)* (bei älterer One-UI-Version: *Akku → Weitere Akkueinstellungen → Akku schützen*). So kann das Tablet dauerhaft am Ladegerät bleiben.
+2. **Akku-Einschränkung für Termux aufheben** *(nach Schritt 2)*:
+   *Einstellungen → Apps → Termux → Akku → **Nicht eingeschränkt***.
+3. **Tiefer Standby für Termux deaktivieren** *(nach Schritt 2)*:
+   *Einstellungen → Akku → Grenzen der Hintergrundnutzung → Apps im tiefen Standby* prüfen und sicherstellen, dass **Termux** dort **nicht** eingetragen ist (am besten zu *Apps nie im Standby* hinzufügen).
+
+### 2. Termux über F-Droid installieren
+
+> **Wichtig:** Installiere **nicht** die veraltete Termux-Version aus dem Google Play Store – diese erhält keine Paket-Updates mehr und funktioniert nicht zuverlässig.
+
+1. Lade **F-Droid** auf dem Tablet herunter: [https://f-droid.org](https://f-droid.org)
+2. Öffne F-Droid, suche nach **Termux** und installiere die App.
+3. Öffne Termux einmal und führe danach die Schritte aus Punkt 1 (Akku → *Nicht eingeschränkt* & *Tiefer Standby* aus) für Termux durch.
+
+### 3. Projekt auf das Tablet übertragen & einrichten
+
+Übertrage den Ordner `owlet-sleep-circle` auf das Tablet (z. B. per `git clone`, USB-Kabel oder ZIP-Download). Falls du Dateien aus dem Android-Download-Ordner kopieren möchtest, gib Termux einmalig Speicherzugriff (`termux-setup-storage`) und kopiere das Projekt ins Termux-Home-Verzeichnis (`~/owlet-sleep-circle`), da dort Ausführungsrechte unterstützt werden:
+
+```bash
+cd ~/owlet-sleep-circle
+chmod +x scripts/setup_termux.sh scripts/start.sh
+./scripts/setup_termux.sh
+```
+
+Das Setup-Skript aktualisiert Termux, installiert Python, SQLite und benötigte Build-Werkzeuge, legt eine virtuelle Umgebung (`.venv`) an und installiert alle Python-Abhängigkeiten.
+
+### 4. Owlet Schlafkreis starten
+
+```bash
+./scripts/start.sh
+```
+
+Das Skript aktiviert automatisch `termux-wake-lock` (damit das Tablet den Datensammler nicht pausiert) und zeigt dir beide Adressen im Terminal an:
+
+- **Direkt auf dem Tablet:** `http://localhost:8080`
+- **Für Smartphones im selben WLAN:** `http://<Tablet-IP>:8080`
+
+### 5. Auf dem Smartphone als App installieren
+
+1. Öffne im Browser deines Smartphones (im selben WLAN) die angezeigte Adresse `http://<Tablet-IP>:8080`.
+2. Tippe im Browser-Menü auf **„Zum Startbildschirm hinzufügen“** (Android/Chrome bzw. iOS/Safari → Teilen-Symbol → *Zum Home-Bildschirm*).
+3. Danach startet *Owlet Schlafkreis* wie eine native App im Vollbild.
+
+### 6. Vom Demo-Modus auf dein echtes Owlet-Konto wechseln
+
+Standardmäßig startet *Owlet Schlafkreis* im **Demo-Modus**, damit du die Oberfläche sofort testen kannst. Sobald alles läuft:
+
+1. Öffne in der App die **Einstellungen** (Zahnrad-Symbol).
+2. Deaktiviere den **Demo-Modus** bzw. wähle den Live-/Owlet-Modus.
+3. Gib deine Owlet-Zugangsdaten ein und wähle als Region **`Europe`** (`eu`).
+4. Speichere die Einstellungen – der Datensammler verbindet sich anschließend automatisch mit deinem Owlet-Konto.
+
+---
+
+## Lokal auf PC / Mac / Linux testen
+
+Zum schnellen Ausprobieren oder Entwickeln auf einem normalen Rechner:
+
+```bash
+cd owlet-sleep-circle
+python3 -m venv .venv
+source .venv/bin/activate
+pip install -r requirements.txt
+./scripts/start.sh
+```
+
+Anschließend im Browser `http://localhost:8080` öffnen.
+
+### Automatisierte Tests ausführen
+
+```bash
+pytest -v
+```

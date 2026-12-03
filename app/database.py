@@ -1,0 +1,509 @@
+"""Async SQLite database wrapper and realistic demo data seeder."""
+
+from __future__ import annotations
+
+import json
+import random
+from contextlib import asynccontextmanager
+from datetime import date, datetime, timedelta
+from pathlib import Path
+from typing import Any, AsyncIterator
+
+import aiosqlite
+
+from app.config import (
+    DB_PATH,
+    DEFAULT_SETTINGS,
+    deserialize_setting,
+    serialize_setting,
+)
+
+SCHEMA_SQL = """
+CREATE TABLE IF NOT EXISTS readings (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    timestamp TEXT NOT NULL,
+    epoch INTEGER NOT NULL,
+    heart_rate INTEGER,
+    oxygen INTEGER,
+    movement INTEGER,
+    sleep_state TEXT NOT NULL,
+    battery INTEGER,
+    charging INTEGER,
+    signal_strength INTEGER,
+    skin_temp REAL,
+    base_station_on INTEGER,
+    sock_disconnected INTEGER,
+    alerts_json TEXT,
+    raw_json TEXT
+);
+
+CREATE INDEX IF NOT EXISTS idx_readings_epoch ON readings(epoch);
+
+CREATE TABLE IF NOT EXISTS settings (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+);
+"""
+
+
+@asynccontextmanager
+async def get_connection(db_path: Path | str = DB_PATH) -> AsyncIterator[aiosqlite.Connection]:
+    """Open an async SQLite connection configured with WAL mode and Row factory."""
+    path = Path(db_path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    conn = await aiosqlite.connect(str(path))
+    conn.row_factory = aiosqlite.Row
+    try:
+        await conn.execute("PRAGMA journal_mode=WAL;")
+        await conn.execute("PRAGMA synchronous=NORMAL;")
+        await conn.execute("PRAGMA busy_timeout=5000;")
+        yield conn
+    finally:
+        await conn.close()
+
+
+async def init_db(db_path: Path | str = DB_PATH) -> None:
+    """Initialize database schema and ensure default settings exist."""
+    async with get_connection(db_path) as conn:
+        await conn.executescript(SCHEMA_SQL)
+        for key, value in DEFAULT_SETTINGS.items():
+            await conn.execute(
+                "INSERT OR IGNORE INTO settings (key, value) VALUES (?, ?)",
+                (key, serialize_setting(value)),
+            )
+        await conn.commit()
+
+
+async def get_settings(db_path: Path | str = DB_PATH) -> dict[str, Any]:
+    """Return all application settings merged with defaults."""
+    result = dict(DEFAULT_SETTINGS)
+    async with get_connection(db_path) as conn:
+        async with conn.execute("SELECT key, value FROM settings") as cursor:
+            rows = await cursor.fetchall()
+            for row in rows:
+                key = row["key"]
+                if key in DEFAULT_SETTINGS:
+                    result[key] = deserialize_setting(key, row["value"])
+    return result
+
+
+async def save_settings(db_path: Path | str = DB_PATH, updates: dict[str, Any] | None = None) -> dict[str, Any]:
+    """Upsert setting updates and return the full updated settings dict."""
+    if updates:
+        async with get_connection(db_path) as conn:
+            for key, value in updates.items():
+                if key in DEFAULT_SETTINGS:
+                    await conn.execute(
+                        "INSERT INTO settings (key, value) VALUES (?, ?) "
+                        "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                        (key, serialize_setting(value)),
+                    )
+            await conn.commit()
+    return await get_settings(db_path)
+
+
+def _reading_to_tuple(r: dict[str, Any]) -> tuple[Any, ...]:
+    alerts = r.get("alerts_json")
+    if alerts is None and "alerts" in r:
+        alerts = json.dumps(r["alerts"])
+    elif isinstance(alerts, (list, dict)):
+        alerts = json.dumps(alerts)
+
+    raw = r.get("raw_json")
+    if isinstance(raw, (list, dict)):
+        raw = json.dumps(raw)
+
+    return (
+        r["timestamp"],
+        int(r["epoch"]),
+        r.get("heart_rate"),
+        r.get("oxygen"),
+        r.get("movement"),
+        r["sleep_state"],
+        r.get("battery"),
+        r.get("charging"),
+        r.get("signal_strength"),
+        r.get("skin_temp"),
+        r.get("base_station_on"),
+        r.get("sock_disconnected"),
+        alerts if alerts is not None else "[]",
+        raw,
+    )
+
+
+INSERT_READING_SQL = """
+INSERT INTO readings (
+    timestamp, epoch, heart_rate, oxygen, movement, sleep_state,
+    battery, charging, signal_strength, skin_temp, base_station_on,
+    sock_disconnected, alerts_json, raw_json
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+"""
+
+
+async def insert_reading(db_path: Path | str, reading: dict[str, Any]) -> int:
+    """Insert a single reading and return its row id."""
+    async with get_connection(db_path) as conn:
+        cursor = await conn.execute(INSERT_READING_SQL, _reading_to_tuple(reading))
+        await conn.commit()
+        return int(cursor.lastrowid or 0)
+
+
+async def insert_readings_bulk(db_path: Path | str, readings: list[dict[str, Any]]) -> int:
+    """Bulk-insert multiple readings in a single transaction."""
+    if not readings:
+        return 0
+    tuples = [_reading_to_tuple(r) for r in readings]
+    async with get_connection(db_path) as conn:
+        await conn.executemany(INSERT_READING_SQL, tuples)
+        await conn.commit()
+    return len(tuples)
+
+
+async def count_readings(db_path: Path | str = DB_PATH) -> int:
+    """Return total number of rows in readings."""
+    async with get_connection(db_path) as conn:
+        async with conn.execute("SELECT COUNT(*) AS cnt FROM readings") as cursor:
+            row = await cursor.fetchone()
+            return int(row["cnt"]) if row else 0
+
+
+async def clear_readings(db_path: Path | str = DB_PATH) -> None:
+    """Delete all rows from readings."""
+    async with get_connection(db_path) as conn:
+        await conn.execute("DELETE FROM readings")
+        await conn.commit()
+
+
+async def get_latest_reading(db_path: Path | str = DB_PATH) -> dict[str, Any] | None:
+    """Return the most recent reading or None if the table is empty."""
+    async with get_connection(db_path) as conn:
+        async with conn.execute(
+            "SELECT * FROM readings ORDER BY epoch DESC, id DESC LIMIT 1"
+        ) as cursor:
+            row = await cursor.fetchone()
+            return dict(row) if row else None
+
+
+async def get_state_since(
+    db_path: Path | str, current_state: str, latest_epoch: int
+) -> tuple[str | None, int]:
+    """Find the timestamp when the current contiguous sleep_state began.
+
+    Returns (state_since_iso, state_duration_sec).
+    """
+    async with get_connection(db_path) as conn:
+        # Find the most recent reading with a DIFFERENT state before latest_epoch
+        async with conn.execute(
+            "SELECT epoch FROM readings WHERE sleep_state != ? AND epoch <= ? "
+            "ORDER BY epoch DESC, id DESC LIMIT 1",
+            (current_state, latest_epoch),
+        ) as cursor:
+            prev_diff = await cursor.fetchone()
+
+        if prev_diff is not None:
+            diff_epoch = int(prev_diff["epoch"])
+            async with conn.execute(
+                "SELECT timestamp, epoch FROM readings "
+                "WHERE sleep_state = ? AND epoch > ? "
+                "ORDER BY epoch ASC, id ASC LIMIT 1",
+                (current_state, diff_epoch),
+            ) as cursor:
+                first_same = await cursor.fetchone()
+        else:
+            async with conn.execute(
+                "SELECT timestamp, epoch FROM readings "
+                "WHERE sleep_state = ? "
+                "ORDER BY epoch ASC, id ASC LIMIT 1",
+                (current_state,),
+            ) as cursor:
+                first_same = await cursor.fetchone()
+
+    if not first_same:
+        return None, 0
+
+    since_ts = str(first_same["timestamp"])
+    since_epoch = int(first_same["epoch"])
+    duration_sec = max(0, latest_epoch - since_epoch)
+    return since_ts, duration_sec
+
+
+async def get_readings_in_range(
+    db_path: Path | str, start_epoch: int, end_epoch: int
+) -> list[dict[str, Any]]:
+    """Fetch readings within [start_epoch, end_epoch] ordered chronologically."""
+    async with get_connection(db_path) as conn:
+        async with conn.execute(
+            "SELECT * FROM readings WHERE epoch >= ? AND epoch <= ? "
+            "ORDER BY epoch ASC, id ASC",
+            (int(start_epoch), int(end_epoch)),
+        ) as cursor:
+            rows = await cursor.fetchall()
+            return [dict(row) for row in rows]
+
+
+async def get_reading_epoch_bounds(db_path: Path | str = DB_PATH) -> tuple[int | None, int | None]:
+    """Return (min_epoch, max_epoch) across all readings."""
+    async with get_connection(db_path) as conn:
+        async with conn.execute(
+            "SELECT MIN(epoch) AS min_e, MAX(epoch) AS max_e FROM readings"
+        ) as cursor:
+            row = await cursor.fetchone()
+            if not row or row["min_e"] is None:
+                return None, None
+            return int(row["min_e"]), int(row["max_e"])
+
+
+def _build_day_schedule(night_date: date) -> list[tuple[datetime, datetime, str]]:
+    """Build a realistic 24-hour sleep/wake schedule starting at night_date 18:00.
+
+    Covers:
+    - Evening offline/charging until bedtime (~19:15–19:45)
+    - Night sleep with 45–90 min deep/light cycles & 2–3 clear wake episodes
+    - Morning wake-up (~07:10–07:40)
+    - Daytime morning nap (~10:15–11:15) & afternoon nap (~14:00–15:30)
+    - Sock off/charging during daytime awake periods
+    """
+    rng = random.Random(night_date.toordinal() * 97 + 13)
+    base = datetime(night_date.year, night_date.month, night_date.day, 18, 0, 0)
+    end_of_cycle = base + timedelta(hours=24)  # next day 18:00
+
+    # Bedtime between 19:15 and 19:45
+    bedtime_offset = rng.randint(75, 105)  # minutes after 18:00
+    settle_start = base + timedelta(minutes=bedtime_offset - rng.randint(8, 14))
+    sleep_start = base + timedelta(minutes=bedtime_offset)
+
+    # Morning wake-up between 07:10 and 07:40 next day (790..820 min after 18:00)
+    morning_wake = base + timedelta(minutes=rng.randint(790, 820))
+    morning_sock_off = morning_wake + timedelta(minutes=rng.randint(16, 24))
+
+    # Plan 2 or 3 night wake episodes
+    wake_windows: list[tuple[datetime, datetime]] = []
+    # Optional late-evening wake (50% of nights)
+    if rng.random() < 0.55:
+        w0_start = base + timedelta(minutes=rng.randint(275, 315))  # ~22:35-23:15
+        w0_end = w0_start + timedelta(minutes=rng.randint(9, 14))
+        wake_windows.append((w0_start, w0_end))
+
+    # Classic middle-of-night wake (~01:25-01:55)
+    w1_start = base + timedelta(minutes=rng.randint(445, 470))  # 01:25-01:50
+    w1_end = w1_start + timedelta(minutes=rng.randint(14, 20))
+    wake_windows.append((w1_start, w1_end))
+
+    # Early-morning wake (~04:30-05:00)
+    w2_start = base + timedelta(minutes=rng.randint(630, 655))  # 04:30-04:55
+    w2_end = w2_start + timedelta(minutes=rng.randint(14, 20))
+    wake_windows.append((w2_start, w2_end))
+
+    schedule: list[tuple[datetime, datetime, str]] = []
+    schedule.append((base, settle_start, "offline"))
+    schedule.append((settle_start, sleep_start, "awake"))
+
+    # Fill night stretches between wake windows with realistic deep/light cycles
+    cursor = sleep_start
+    all_stops = wake_windows + [(morning_wake, morning_sock_off)]
+    for idx, (w_start, w_end) in enumerate(all_stops):
+        # First half of night favors deeper sleep; later stretches have more light sleep
+        prefer_deep = idx < len(all_stops) - 1
+        while cursor < w_start:
+            remaining = int((w_start - cursor).total_seconds() // 60)
+            if remaining <= 0:
+                break
+            # Start each stretch with light sleep (10-18 min), then alternate deep/light
+            if cursor == sleep_start or (schedule and schedule[-1][2] == "awake"):
+                dur = min(remaining, rng.randint(10, 18))
+                state = "light"
+            elif schedule[-1][2] == "light":
+                cycle_min = 38 if prefer_deep else 25
+                cycle_max = 72 if prefer_deep else 48
+                dur = min(remaining, rng.randint(cycle_min, cycle_max))
+                state = "deep"
+            else:
+                dur = min(remaining, rng.randint(18, 36))
+                state = "light"
+            nxt = cursor + timedelta(minutes=dur)
+            schedule.append((cursor, nxt, state))
+            cursor = nxt
+
+        # Add the wake episode
+        schedule.append((w_start, w_end, "awake"))
+        cursor = w_end
+
+    # Daytime: morning nap (~10:15-11:15) and afternoon nap (~14:00-15:30)
+    nap1_start = base + timedelta(minutes=rng.randint(965, 985))  # 10:05-10:25
+    nap1_dur = rng.randint(52, 70)
+    nap1_end = nap1_start + timedelta(minutes=nap1_dur)
+
+    nap2_start = base + timedelta(minutes=rng.randint(1190, 1215))  # 13:50-14:15
+    nap2_dur = rng.randint(75, 98)
+    nap2_end = nap2_start + timedelta(minutes=nap2_dur)
+
+    # Morning awake (sock charging) -> Nap 1
+    schedule.append((morning_sock_off, nap1_start - timedelta(minutes=5), "offline"))
+    schedule.append((nap1_start - timedelta(minutes=5), nap1_start, "awake"))
+    nap1_mid1 = nap1_start + timedelta(minutes=12)
+    nap1_mid2 = nap1_end - timedelta(minutes=14)
+    schedule.append((nap1_start, nap1_mid1, "light"))
+    schedule.append((nap1_mid1, nap1_mid2, "deep"))
+    schedule.append((nap1_mid2, nap1_end, "light"))
+    schedule.append((nap1_end, nap1_end + timedelta(minutes=5), "awake"))
+
+    # Midday awake (sock charging) -> Nap 2
+    schedule.append((nap1_end + timedelta(minutes=5), nap2_start - timedelta(minutes=5), "offline"))
+    schedule.append((nap2_start - timedelta(minutes=5), nap2_start, "awake"))
+    nap2_mid1 = nap2_start + timedelta(minutes=14)
+    nap2_mid2 = nap2_end - timedelta(minutes=18)
+    schedule.append((nap2_start, nap2_mid1, "light"))
+    schedule.append((nap2_mid1, nap2_mid2, "deep"))
+    schedule.append((nap2_mid2, nap2_end, "light"))
+    schedule.append((nap2_end, nap2_end + timedelta(minutes=6), "awake"))
+
+    # Late afternoon offline until 18:00 next evening
+    schedule.append((nap2_end + timedelta(minutes=6), end_of_cycle, "offline"))
+    return schedule
+
+
+def generate_vital_sample(
+    state: str,
+    rng: random.Random,
+    prev_hr: float | None = None,
+    prev_spo2: float | None = None,
+    prev_temp: float | None = None,
+    battery: float = 95.0,
+) -> dict[str, Any]:
+    """Generate a single realistic vital-sign sample for the given sleep_state."""
+    if state == "offline":
+        new_batt = min(100.0, battery + 0.45)
+        return {
+            "heart_rate": None,
+            "oxygen": None,
+            "movement": 0,
+            "sleep_state": "offline",
+            "battery": int(round(new_batt)),
+            "charging": 1,
+            "signal_strength": rng.randint(88, 96),
+            "skin_temp": None,
+            "base_station_on": 1,
+            "sock_disconnected": 1,
+            "alerts_json": "[]",
+            "raw_json": None,
+            "_battery_f": new_batt,
+        }
+
+    if state == "deep":
+        hr_lo, hr_hi = 112, 126
+        sp_lo, sp_hi = 97, 100
+        mv_lo, mv_hi = 0, 4
+        t_lo, t_hi = 36.4, 36.8
+    elif state == "light":
+        hr_lo, hr_hi = 122, 135
+        sp_lo, sp_hi = 96, 99
+        mv_lo, mv_hi = 3, 12
+        t_lo, t_hi = 36.5, 36.9
+    else:  # awake
+        hr_lo, hr_hi = 138, 158
+        sp_lo, sp_hi = 96, 100
+        mv_lo, mv_hi = 18, 45
+        t_lo, t_hi = 36.6, 37.1
+
+    hr_target = (hr_lo + hr_hi) / 2.0
+    if prev_hr is None:
+        hr_val = rng.uniform(hr_lo, hr_hi)
+    else:
+        # Smooth drift toward state's range
+        hr_val = prev_hr + (hr_target - prev_hr) * 0.35 + rng.uniform(-2.5, 2.5)
+        hr_val = max(hr_lo, min(hr_hi, hr_val))
+
+    sp_target = (sp_lo + sp_hi) / 2.0
+    if prev_spo2 is None:
+        sp_val = rng.uniform(sp_lo, sp_hi)
+    else:
+        sp_val = prev_spo2 + (sp_target - prev_spo2) * 0.4 + rng.uniform(-0.8, 0.8)
+        sp_val = max(sp_lo, min(sp_hi, sp_val))
+
+    t_target = (t_lo + t_hi) / 2.0
+    if prev_temp is None:
+        t_val = rng.uniform(t_lo, t_hi)
+    else:
+        t_val = prev_temp + (t_target - prev_temp) * 0.25 + rng.uniform(-0.05, 0.05)
+        t_val = max(t_lo, min(t_hi, t_val))
+
+    movement = rng.randint(mv_lo, mv_hi)
+    new_batt = max(20.0, battery - 0.045)
+
+    return {
+        "heart_rate": int(round(hr_val)),
+        "oxygen": int(round(sp_val)),
+        "movement": movement,
+        "sleep_state": state,
+        "battery": int(round(new_batt)),
+        "charging": 0,
+        "signal_strength": rng.randint(84, 96),
+        "skin_temp": round(t_val, 1),
+        "base_station_on": 1,
+        "sock_disconnected": 0,
+        "alerts_json": "[]",
+        "raw_json": None,
+        "_battery_f": new_batt,
+    }
+
+
+async def seed_demo_data(
+    db_path: Path | str = DB_PATH,
+    force: bool = False,
+    now: datetime | None = None,
+) -> int:
+    """Seed 3 realistic nights + days of baby sleep data up to the current local time.
+
+    Skips seeding if readings already exist unless `force=True`.
+    Returns the number of inserted readings.
+    """
+    existing = await count_readings(db_path)
+    if existing > 0 and not force:
+        return 0
+    if force and existing > 0:
+        await clear_readings(db_path)
+
+    current = (now or datetime.now()).replace(second=0, microsecond=0)
+    # Build 4 consecutive 24h night+day cycles starting 3 days ago at 18:00
+    # so we always have 3 full prior nights plus today's activity right up to `current`.
+    start_night_date = current.date() - timedelta(days=3)
+    schedules: list[tuple[datetime, datetime, str]] = []
+    for day_offset in range(5):
+        night_d = start_night_date + timedelta(days=day_offset)
+        schedules.extend(_build_day_schedule(night_d))
+
+    rng = random.Random(4207)
+    readings: list[dict[str, Any]] = []
+    prev_hr: float | None = None
+    prev_spo2: float | None = None
+    prev_temp: float | None = None
+    battery = 98.0
+
+    for seg_start, seg_end, state in schedules:
+        if seg_start > current:
+            break
+        effective_end = min(seg_end, current + timedelta(minutes=1))
+        t = seg_start
+        while t < effective_end:
+            sample = generate_vital_sample(
+                state=state,
+                rng=rng,
+                prev_hr=prev_hr,
+                prev_spo2=prev_spo2,
+                prev_temp=prev_temp,
+                battery=battery,
+            )
+            battery = sample.pop("_battery_f")
+            if sample["heart_rate"] is not None:
+                prev_hr = float(sample["heart_rate"])
+            if sample["oxygen"] is not None:
+                prev_spo2 = float(sample["oxygen"])
+            if sample["skin_temp"] is not None:
+                prev_temp = float(sample["skin_temp"])
+
+            sample["timestamp"] = t.strftime("%Y-%m-%dT%H:%M:%S")
+            sample["epoch"] = int(t.timestamp())
+            readings.append(sample)
+            t += timedelta(minutes=1)
+
+    return await insert_readings_bulk(db_path, readings)

@@ -3,6 +3,17 @@
 Alle wesentlichen Änderungen an **Owlet Schlafkreis** werden in dieser Datei dokumentiert.  
 Das Format orientiert sich an [Keep a Changelog](https://keepachangelog.com/de/1.1.0/) und nutzt [Semantic Versioning](https://semver.org/lang/de/).
 
+## [0.2.1] - 2026-12-03
+
+### Verbessert
+- **Übersichtlichkeit & Null-Überlappung am Schlafkreis:**
+  - Alle frei schwebenden Zeit-Pills innerhalb des Rings entfernt, sodass die zentrale Anzeige (Gesamtschlaf / ausgewählte Phase) auch auf schmalen Smartphones jederzeit komplett frei lesbar bleibt.
+  - Kompakte Marker direkt **auf** dem Ring: nummerierte Punkte (`1`, `2`, `3`) auf den gestrichelten Nickerchen-Prognosen, kompakter Mond-Pin (`☾`) für die Schlafenszeit und klare bernsteinfarbene Wach-Pins.
+  - Neue **Schnellübersicht-Chip-Leiste** direkt unter dem Kreis: zeigt alle Wachzeiten, prognostizierten Nickerchen und die Schlafenszeit übersichtlich, antippbar und automatisch umbrechend ohne Überlappung.
+- **Mobiles Layout & Farbharmonie:**
+  - Kompaktere Titel und flexibles Umbrechen in der Tagesplan-Karte (`flex-wrap`) für schmale Handy-Displays.
+  - Ruhiges Mondlicht-Blau für die Schlafenszeit passend zur Nacht-Farbpalette.
+
 ## [0.2.0] - 2026-12-03
 
 ### Hinzugefügt

@@ -85,6 +85,7 @@
     centerEditNapBtn: document.getElementById('center-edit-nap-btn'),
     clearSelectionBtn: document.getElementById('clear-selection-btn'),
     legendPredict: document.getElementById('legend-predict'),
+    circleQuickStrip: document.getElementById('circle-quick-strip'),
 
     dayplanCard: document.getElementById('dayplan-card'),
     dayplanSourceMeta: document.getElementById('dayplan-source-meta'),
@@ -852,11 +853,15 @@
 
       const title = document.createElement('span');
       title.className = 'dayplan-title';
-      title.textContent = `${num}. Nickerchen (Prognose)`;
+      title.textContent = `${num}. Nickerchen`;
+      const pChip = document.createElement('span');
+      pChip.className = 'dayplan-note-chip chip-predict';
+      pChip.textContent = 'Prognose';
+      title.appendChild(pChip);
 
       const time = document.createElement('span');
       time.className = 'dayplan-time mono';
-      time.textContent = `ca. ${formatTimeHHMM(p.start)} – ${formatTimeHHMM(p.end)} (${Math.round(p.duration_min)} Min.)`;
+      time.textContent = `ca. ${formatTimeHHMM(p.start)} – ${formatTimeHHMM(p.end)} · ${Math.round(p.duration_min)} Min.`;
 
       info.appendChild(title);
       info.appendChild(time);
@@ -1060,6 +1065,7 @@
     // 4b. Predicted Naps (dashed arcs in 24h-Tag mode) & Bedtime Marker (both 24h & upcoming Night)
     let hasPredictionVisuals = false;
     const pred = appState.predictions;
+    const quickChips = []; // {kind: 'wake'|'predict'|'bedtime', label, active, onClick}
 
     if (pred && data.mode === 'day24' && pred.date === data.date) {
       const predNaps = pred.predicted_naps || [];
@@ -1079,6 +1085,11 @@
             appState.selectedPrediction.type === 'nap' &&
             (appState.selectedPrediction.nap_number ?? appState.selectedPrediction.index) === predNum;
 
+          const onSelectPred = (ev) => {
+            if (ev) ev.stopPropagation();
+            selectPrediction({ type: 'nap', nap_number: predNum, ...p });
+          };
+
           const arc = createSvgEl('path', {
             d: describeArc(cx, cy, R, startDeg, endDeg),
             fill: 'none',
@@ -1086,17 +1097,13 @@
             'stroke-width': isSelectedPred ? 28 : 22,
             'stroke-dasharray': '6 5',
             'stroke-linecap': 'butt',
-            opacity: isSelectedPred ? 0.95 : (hasSelection ? 0.42 : 0.75),
+            opacity: isSelectedPred ? 0.95 : (hasSelection ? 0.42 : 0.78),
             class: 'predict-arc',
             tabindex: '0',
             role: 'button',
             'aria-label': `Prognose ${predNum}. Nickerchen, ca. ${formatTimeHHMM(p.start)} bis ${formatTimeHHMM(p.end)}`
           });
 
-          const onSelectPred = (ev) => {
-            ev.stopPropagation();
-            selectPrediction({ type: 'nap', nap_number: predNum, ...p });
-          };
           arc.addEventListener('click', onSelectPred);
           arc.addEventListener('keydown', (ev) => {
             if (ev.key === 'Enter' || ev.key === ' ') {
@@ -1106,25 +1113,42 @@
           });
           predGroup.appendChild(arc);
 
-          // Subtle ~HH:MM label just inside the ring
+          // Compact numbered badge centered directly ON the dashed arc (never collides with center text)
           const midDeg = (startDeg + endDeg) / 2;
-          const lblPos = polarToCartesian(cx, cy, R - baseStroke / 2 - 17, midDeg);
-          const lbl = createSvgEl('text', {
-            x: lblPos.x.toFixed(2),
-            y: lblPos.y.toFixed(2),
+          const badgePos = polarToCartesian(cx, cy, R, midDeg);
+          const badgeG = createSvgEl('g', { class: 'predict-badge-group' });
+          badgeG.appendChild(createSvgEl('circle', {
+            cx: badgePos.x.toFixed(2),
+            cy: badgePos.y.toFixed(2),
+            r: isSelectedPred ? 10 : 8.5,
+            fill: 'var(--wake-pin-bg)',
+            stroke: 'var(--state-predict)',
+            'stroke-width': isSelectedPred ? 2.2 : 1.6
+          }));
+          const numTxt = createSvgEl('text', {
+            x: badgePos.x.toFixed(2),
+            y: badgePos.y.toFixed(2),
             'text-anchor': 'middle',
             'dominant-baseline': 'central',
-            class: 'predict-label',
-            'pointer-events': 'none'
+            class: 'predict-badge-num'
           });
-          lbl.textContent = `~${formatTimeHHMM(p.start)}`;
-          predGroup.appendChild(lbl);
+          numTxt.textContent = String(predNum);
+          badgeG.appendChild(numTxt);
+          badgeG.addEventListener('click', onSelectPred);
+          predGroup.appendChild(badgeG);
+
+          quickChips.push({
+            kind: 'predict',
+            label: `${predNum}. ~${formatTimeHHMM(p.start)}`,
+            active: isSelectedPred,
+            onClick: onSelectPred
+          });
         }
         svg.appendChild(predGroup);
       }
     }
 
-    // Bedtime Marker (🌙 ~19:30) on 24h-Tag mode AND upcoming Night mode
+    // Bedtime Marker (compact 🌙 badge directly ON the ring — zero overlap with center)
     const bedtime = extractBedtimeInfo(pred);
     if (bedtime && bedtime.time && data.window_start && data.window_end) {
       let btOffsetMin = null;
@@ -1143,8 +1167,12 @@
         hasPredictionVisuals = true;
         const btDeg = minToDeg(btOffsetMin);
         const btPin = polarToCartesian(cx, cy, R, btDeg);
-        const btInner = polarToCartesian(cx, cy, R - baseStroke / 2 - 21, btDeg);
         const isSelectedBt = appState.selectedPrediction && appState.selectedPrediction.type === 'bedtime';
+
+        const onSelectBt = (ev) => {
+          if (ev) ev.stopPropagation();
+          selectPrediction({ type: 'bedtime', ...bedtime });
+        };
 
         const btGroup = createSvgEl('g', {
           class: 'bedtime-marker-group',
@@ -1156,40 +1184,22 @@
         btGroup.appendChild(createSvgEl('circle', {
           cx: btPin.x.toFixed(2),
           cy: btPin.y.toFixed(2),
-          r: isSelectedBt ? 6.5 : 5,
+          r: isSelectedBt ? 11.5 : 9.5,
           fill: 'var(--wake-pin-bg)',
           stroke: 'var(--state-bedtime)',
-          'stroke-width': isSelectedBt ? 2.8 : 2.2
+          'stroke-width': isSelectedBt ? 2.4 : 1.8
         }));
 
-        const pillW = 54;
-        const pillH = 17;
-        btGroup.appendChild(createSvgEl('rect', {
-          x: (btInner.x - pillW / 2).toFixed(2),
-          y: (btInner.y - pillH / 2).toFixed(2),
-          width: pillW,
-          height: pillH,
-          rx: 7,
-          fill: 'var(--wake-label-bg)',
-          stroke: 'var(--state-bedtime)',
-          'stroke-width': isSelectedBt ? 1.5 : 1,
-          'stroke-dasharray': '3 2'
-        }));
-
-        const btTxt = createSvgEl('text', {
-          x: btInner.x.toFixed(2),
-          y: btInner.y.toFixed(2),
+        const btIcon = createSvgEl('text', {
+          x: btPin.x.toFixed(2),
+          y: (btPin.y + 0.5).toFixed(2),
           'text-anchor': 'middle',
           'dominant-baseline': 'central',
-          class: 'bedtime-marker-label'
+          class: 'bedtime-pin-icon'
         });
-        btTxt.textContent = `🌙 ~${formatTimeHHMM(bedtime.time)}`;
-        btGroup.appendChild(btTxt);
+        btIcon.textContent = '☾';
+        btGroup.appendChild(btIcon);
 
-        const onSelectBt = (ev) => {
-          ev.stopPropagation();
-          selectPrediction({ type: 'bedtime', ...bedtime });
-        };
         btGroup.addEventListener('click', onSelectBt);
         btGroup.addEventListener('keydown', (ev) => {
           if (ev.key === 'Enter' || ev.key === ' ') {
@@ -1199,6 +1209,13 @@
         });
 
         svg.appendChild(btGroup);
+
+        quickChips.push({
+          kind: 'bedtime',
+          label: `☾ ~${formatTimeHHMM(bedtime.time)}`,
+          active: isSelectedBt,
+          onClick: onSelectBt
+        });
       }
     }
 
@@ -1206,40 +1223,25 @@
       dom.legendPredict.classList.toggle('hidden', !(data.mode === 'day24' || hasPredictionVisuals));
     }
 
-    // 5. Automatic Wake-Up Markers with non-overlapping time labels
+    // 5. Automatic Wake-Up Pins directly ON the ring (clean, zero inner-ring clutter)
     const wakeEvents = data.wake_events || [];
     if (wakeEvents.length > 0) {
       const wakesGroup = createSvgEl('g', { class: 'ring-wake-markers' });
 
-      const markers = wakeEvents.map((w) => {
+      const sortedWakes = [...wakeEvents].sort(
+        (a, b) => Number(a.start_offset_min ?? 0) - Number(b.start_offset_min ?? 0)
+      );
+
+      for (const w of sortedWakes) {
         const startMin = Number(w.start_offset_min ?? 0);
-        const endMin = Number(w.end_offset_min ?? startMin);
         const anchorDeg = minToDeg(startMin);
-        const midDeg = minToDeg((startMin + endMin) / 2);
-        return {
-          wake: w,
-          anchorDeg,
-          midDeg,
-          labelDeg: anchorDeg,
-          labelOffsetR: 0
-        };
-      }).sort((a, b) => a.anchorDeg - b.anchorDeg);
-
-      const minGapDeg = 22;
-      for (let pass = 0; pass < 3; pass++) {
-        for (let i = 1; i < markers.length; i++) {
-          const diff = markers[i].labelDeg - markers[i - 1].labelDeg;
-          if (diff < minGapDeg) {
-            const push = (minGapDeg - diff) / 2;
-            markers[i - 1].labelDeg = Math.max(0, markers[i - 1].labelDeg - push);
-            markers[i].labelDeg = Math.min(358, markers[i].labelDeg + push);
-          }
-        }
-      }
-
-      for (const m of markers) {
-        const w = m.wake;
         const isSelected = appState.selectedSegId != null && String(w.id) === String(appState.selectedSegId);
+
+        const selectWake = (ev) => {
+          if (ev) ev.stopPropagation();
+          selectSegmentAndFocus(w.id, { focusChart: true });
+        };
+
         const g = createSvgEl('g', {
           class: 'wake-marker-group',
           role: 'button',
@@ -1247,26 +1249,13 @@
           'aria-label': `Wachphase um ${formatTimeHHMM(w.start)}, ${formatDurationMin(w.duration_min)}`
         });
 
-        const pinPos = polarToCartesian(cx, cy, R, m.anchorDeg);
-        const outerEdge = polarToCartesian(cx, cy, R + baseStroke / 2 + 2, m.anchorDeg);
-        const labelR = R - baseStroke / 2 - 19;
-        const innerTickStart = polarToCartesian(cx, cy, R - baseStroke / 2 - 1, m.anchorDeg);
-        const labelPos = polarToCartesian(cx, cy, labelR, m.labelDeg);
-
-        g.appendChild(createSvgEl('line', {
-          x1: innerTickStart.x.toFixed(2),
-          y1: innerTickStart.y.toFixed(2),
-          x2: labelPos.x.toFixed(2),
-          y2: labelPos.y.toFixed(2),
-          stroke: 'var(--state-awake-hi)',
-          'stroke-width': isSelected ? 1.8 : 1.1,
-          opacity: isSelected ? 0.95 : 0.65
-        }));
+        const pinPos = polarToCartesian(cx, cy, R, anchorDeg);
+        const outerEdge = polarToCartesian(cx, cy, R + baseStroke / 2 + 2.5, anchorDeg);
 
         g.appendChild(createSvgEl('circle', {
           cx: pinPos.x.toFixed(2),
           cy: pinPos.y.toFixed(2),
-          r: isSelected ? 6.5 : 5,
+          r: isSelected ? 7.5 : 5.5,
           fill: 'var(--wake-pin-bg)',
           stroke: 'var(--state-awake-hi)',
           'stroke-width': isSelected ? 3 : 2.4
@@ -1279,34 +1268,6 @@
           fill: 'var(--state-awake-hi)'
         }));
 
-        const timeStr = formatTimeHHMM(w.start);
-        const pillW = 38;
-        const pillH = 16;
-        g.appendChild(createSvgEl('rect', {
-          x: (labelPos.x - pillW / 2).toFixed(2),
-          y: (labelPos.y - pillH / 2).toFixed(2),
-          width: pillW,
-          height: pillH,
-          rx: 6,
-          fill: 'var(--wake-label-bg)',
-          stroke: 'var(--state-awake)',
-          'stroke-width': isSelected ? 1.5 : 0.9
-        }));
-
-        const txt = createSvgEl('text', {
-          x: labelPos.x.toFixed(2),
-          y: labelPos.y.toFixed(2),
-          'text-anchor': 'middle',
-          'dominant-baseline': 'central',
-          class: 'wake-marker-label'
-        });
-        txt.textContent = timeStr;
-        g.appendChild(txt);
-
-        const selectWake = (ev) => {
-          ev.stopPropagation();
-          selectSegmentAndFocus(w.id, { focusChart: true });
-        };
         g.addEventListener('click', selectWake);
         g.addEventListener('keydown', (ev) => {
           if (ev.key === 'Enter' || ev.key === ' ') {
@@ -1316,9 +1277,40 @@
         });
 
         wakesGroup.appendChild(g);
+
+        quickChips.unshift({
+          kind: 'wake',
+          label: formatTimeHHMM(w.start),
+          active: isSelected,
+          onClick: selectWake
+        });
       }
 
       svg.appendChild(wakesGroup);
+    }
+
+    // Render clean wrapping quick-glance time strip right below the SVG ring
+    if (dom.circleQuickStrip) {
+      dom.circleQuickStrip.innerHTML = '';
+      if (quickChips.length === 0) {
+        dom.circleQuickStrip.classList.add('hidden');
+      } else {
+        dom.circleQuickStrip.classList.remove('hidden');
+        // Order: wakes chronologically, then predicted naps, then bedtime
+        const ordered = [
+          ...quickChips.filter((c) => c.kind === 'wake').reverse(),
+          ...quickChips.filter((c) => c.kind === 'predict'),
+          ...quickChips.filter((c) => c.kind === 'bedtime')
+        ];
+        for (const item of ordered) {
+          const btn = document.createElement('button');
+          btn.type = 'button';
+          btn.className = `quick-chip chip-${item.kind}${item.active ? ' is-active' : ''}`;
+          btn.innerHTML = `<span class="quick-chip-dot" aria-hidden="true"></span><span class="mono">${item.label}</span>`;
+          btn.addEventListener('click', item.onClick);
+          dom.circleQuickStrip.appendChild(btn);
+        }
+      }
     }
 
     // 6. Current Time Live Needle (if now_offset_min is inside active window)

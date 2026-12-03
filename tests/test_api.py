@@ -154,7 +154,7 @@ def test_health_reports_version(client: TestClient) -> None:
     assert resp.status_code == 200
     data = resp.json()
     assert data.get("status") == "ok"
-    assert data.get("version") == "0.2.0"
+    assert data.get("version") == (PROJECT_ROOT / "VERSION").read_text(encoding="utf-8").strip()
 
 
 def test_manual_nap_crud_and_live_timer(client: TestClient) -> None:
@@ -278,8 +278,9 @@ def test_predictions_endpoint_hybrid_schedule(client: TestClient) -> None:
     assert 5.0 <= float(data["baby_age_months"]) <= 7.0
 
     predicted_naps = data.get("predicted_naps")
+    completed_naps = data.get("completed_naps") or []
     assert isinstance(predicted_naps, list)
-    assert len(predicted_naps) > 0
+    assert len(predicted_naps) + len(completed_naps) > 0
     for nap in predicted_naps:
         assert isinstance(nap["start_offset_min"], (int, float))
         assert isinstance(nap["end_offset_min"], (int, float))

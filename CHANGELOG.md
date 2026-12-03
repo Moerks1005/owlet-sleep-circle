@@ -3,6 +3,24 @@
 Alle wesentlichen Änderungen an **Owlet Schlafkreis** werden in dieser Datei dokumentiert.  
 Das Format orientiert sich an [Keep a Changelog](https://keepachangelog.com/de/1.1.0/) und nutzt [Semantic Versioning](https://semver.org/lang/de/).
 
+## [0.2.0] - 2026-12-03
+
+### Hinzugefügt
+- **Hybrid-Vorhersage für Nickerchen & Schlafenszeit:**
+  - Berechnet altersgerechte Tagespläne auf Basis des hinterlegten Baby-Geburtsdatums kombiniert mit automatisch gelernten, individuellen Wachfenstern.
+- **Dynamische Tagesplan-Karte & Prognose im 24h-Kreis:**
+  - Neue Übersichtskarte **„Heute geplant“** mit erwarteten Nickerchen und empfohlener Schlafenszeit.
+  - Gestrichelte Prognose-Segmente direkt im 24h-Schlafkreis für sofortige Orientierung im Tagesverlauf.
+- **Manuelle Nickerchen & Live-Timer:**
+  - Nickerchen (z. B. im Kinderwagen oder Tragetuch ohne Owlet-Socke) manuell hinzufügen, bearbeiten, mit Notiz versehen und löschen.
+  - Integrierter Live-Timer (**„Nickerchen jetzt starten / stoppen“**) mit automatischer Aktualisierung der Tagesprognose.
+- **1-Tipp-Korrektur für Wachphasen:**
+  - Falsch erkannte Wachphasen lassen sich mit einem Tipp aus der Auswertung entfernen und bei Bedarf jederzeit wiederherstellen.
+
+### Verbessert
+- **Smarte Wachphasen-Erkennung:**
+  - Verbesserter Filter mit individueller Puls-Baseline, konfigurierbarer Mindestdauer und wählbarer Empfindlichkeit (`streng`, `ausgewogen`, `sensibel`), um kurzes Unruhigsein zuverlässig von echten Wachphasen zu trennen.
+
 ## [0.1.0] - 2026-12-03
 
 ### Hinzugefügt

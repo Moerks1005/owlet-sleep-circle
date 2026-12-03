@@ -19,13 +19,18 @@
     days: [],               // [{date, label, total_sleep_min, wake_count}]
     windowData: null,       // response from /api/window
     liveData: null,         // response from /api/live
+    predictions: null,      // response from /api/predictions
     settings: null,         // response from /api/settings
     selectedSegId: null,    // id of selected segment (or wake event id)
+    selectedPrediction: null, // {type: 'nap'|'bedtime', ...}
+    ignoredWakesExpanded: false,
+    editingNap: null,       // nap object when editing in Nap Modal
     chartZoom: 'all',       // 'all' | 'selected' | 'recent3h'
     scrubOffsetMin: null,   // active scrubber X position in minutes
     chartBounds: { start: 0, end: 900 },
     liveTimer: null,
     windowTimer: null,
+    napTickTimer: null,
     isLoadingWindow: false
   };
 
@@ -76,7 +81,18 @@
     selectedTimeRange: document.getElementById('selected-time-range'),
     selectedDuration: document.getElementById('selected-duration'),
     selectedVitals: document.getElementById('selected-vitals'),
+    centerDismissWakeBtn: document.getElementById('center-dismiss-wake-btn'),
+    centerEditNapBtn: document.getElementById('center-edit-nap-btn'),
     clearSelectionBtn: document.getElementById('clear-selection-btn'),
+    legendPredict: document.getElementById('legend-predict'),
+
+    dayplanCard: document.getElementById('dayplan-card'),
+    dayplanSourceMeta: document.getElementById('dayplan-source-meta'),
+    dayplanWakeBadge: document.getElementById('dayplan-wake-badge'),
+    napTimerBtn: document.getElementById('nap-timer-btn'),
+    napTimerLabel: document.getElementById('nap-timer-label'),
+    addNapBtn: document.getElementById('add-nap-btn'),
+    dayplanTimeline: document.getElementById('dayplan-timeline'),
 
     summaryWindowRange: document.getElementById('summary-window-range'),
     kpiDeepSleep: document.getElementById('kpi-deep-sleep'),
@@ -90,6 +106,10 @@
 
     wakeCountBadge: document.getElementById('wake-count-badge'),
     wakeEventsList: document.getElementById('wake-events-list'),
+    ignoredWakesSection: document.getElementById('ignored-wakes-section'),
+    ignoredWakesToggle: document.getElementById('ignored-wakes-toggle'),
+    ignoredWakesSummary: document.getElementById('ignored-wakes-summary'),
+    ignoredWakesList: document.getElementById('ignored-wakes-list'),
 
     chartZoomControls: document.getElementById('chart-zoom-controls'),
     zoomSelectedBtn: document.getElementById('zoom-selected-btn'),
@@ -114,11 +134,28 @@
     settingPassword: document.getElementById('setting-password'),
     settingRegion: document.getElementById('setting-region'),
     settingPollInterval: document.getElementById('setting-poll-interval'),
+    settingBirthdate: document.getElementById('setting-birthdate'),
+    settingWakeSensitivity: document.getElementById('setting-wake-sensitivity'),
+    settingWakeMinDur: document.getElementById('setting-wake-min-dur'),
     settingNightStart: document.getElementById('setting-night-start'),
     settingNightEnd: document.getElementById('setting-night-end'),
     resetDemoBtn: document.getElementById('reset-demo-btn'),
     saveSettingsBtn: document.getElementById('save-settings-btn'),
-    settingsStatus: document.getElementById('settings-status')
+    settingsStatus: document.getElementById('settings-status'),
+
+    napModal: document.getElementById('nap-modal'),
+    napModalTitle: document.getElementById('nap-modal-title'),
+    closeNapBtn: document.getElementById('close-nap-btn'),
+    napForm: document.getElementById('nap-form'),
+    napDate: document.getElementById('nap-date'),
+    napStart: document.getElementById('nap-start'),
+    napEnd: document.getElementById('nap-end'),
+    napNote: document.getElementById('nap-note'),
+    napQuickChips: document.getElementById('nap-quick-chips'),
+    napModalStatus: document.getElementById('nap-modal-status'),
+    deleteNapBtn: document.getElementById('delete-nap-btn'),
+    cancelNapBtn: document.getElementById('cancel-nap-btn'),
+    saveNapBtn: document.getElementById('save-nap-btn')
   };
 
   // =========================================================================
@@ -217,6 +254,50 @@
     const parts = dateStr.split('-').map(Number);
     const dt = new Date(parts[0], parts[1] - 1, parts[2] + deltaDays);
     return `${dt.getFullYear()}-${pad2(dt.getMonth() + 1)}-${pad2(dt.getDate())}`;
+  }
+
+  function formatDateIso(dt) {
+    return `${dt.getFullYear()}-${pad2(dt.getMonth() + 1)}-${pad2(dt.getDate())}`;
+  }
+
+  function formatIsoLocal(dt) {
+    return `${formatDateIso(dt)}T${pad2(dt.getHours())}:${pad2(dt.getMinutes())}:${pad2(dt.getSeconds())}`;
+  }
+
+  function formatCountdown(targetIso) {
+    if (!targetIso) return '';
+    const t = new Date(targetIso).getTime();
+    if (Number.isNaN(t)) return '';
+    const diffMin = Math.round((t - Date.now()) / 60000);
+    if (diffMin < -5) return '';
+    if (diffMin <= 5) return 'jetzt fällig';
+    return `in ${formatDurationMin(diffMin)}`;
+  }
+
+  function extractBedtimeInfo(pred) {
+    if (!pred || !pred.predicted_bedtime) return null;
+    const bt = pred.predicted_bedtime;
+    if (typeof bt === 'string') {
+      const d = new Date(bt);
+      if (Number.isNaN(d.getTime())) return null;
+      return { time: bt, offset_min: d.getHours() * 60 + d.getMinutes() };
+    }
+    const time = bt.time || bt.start || bt.iso || null;
+    let offsetMin = bt.offset_min ?? bt.start_offset_min ?? null;
+    if (offsetMin == null && time) {
+      const d = new Date(time);
+      if (!Number.isNaN(d.getTime())) {
+        offsetMin = d.getHours() * 60 + d.getMinutes();
+      }
+    }
+    return time ? { ...bt, time, offset_min: offsetMin } : null;
+  }
+
+  function getPredictionDate() {
+    if (appState.mode === 'day24' && appState.date) {
+      return appState.date;
+    }
+    return formatDateIso(new Date());
   }
 
   async function apiFetch(url, options = {}) {
@@ -452,10 +533,12 @@
   function selectDate(dateStr) {
     appState.date = dateStr;
     appState.selectedSegId = null;
+    appState.selectedPrediction = null;
     appState.chartZoom = 'all';
     appState.scrubOffsetMin = null;
     updateZoomControlsUI();
     fetchWindow();
+    fetchPredictions();
   }
 
   async function fetchWindow({ preserveSelection = false } = {}) {
@@ -475,6 +558,7 @@
 
       if (!preserveSelection) {
         appState.selectedSegId = null;
+        appState.selectedPrediction = null;
         appState.scrubOffsetMin = null;
       } else if (appState.selectedSegId != null) {
         const stillExists = findSegmentById(appState.selectedSegId);
@@ -494,6 +578,31 @@
     } finally {
       appState.isLoadingWindow = false;
     }
+  }
+
+  async function fetchPredictions() {
+    try {
+      const targetDate = getPredictionDate();
+      const data = await apiFetch(`/api/predictions?date=${encodeURIComponent(targetDate)}`);
+      appState.predictions = data;
+      renderDayPlan();
+      if (appState.windowData) {
+        renderSleepCircle(appState.windowData);
+        renderCenterReadout(appState.windowData);
+      }
+    } catch (_) {
+      appState.predictions = null;
+      renderDayPlan();
+    }
+  }
+
+  async function refreshAllData({ preserveSelection = false } = {}) {
+    await Promise.all([
+      fetchLive(),
+      fetchDays(),
+      fetchWindow({ preserveSelection }),
+      fetchPredictions()
+    ]);
   }
 
   function findSegmentById(id) {
@@ -525,6 +634,299 @@
     renderWakeEventsList(data);
     updateZoomControlsUI();
     renderDetailCharts(data);
+  }
+
+  // =========================================================================
+  // Tagesplan & Prognose Card (v0.2.0)
+  // =========================================================================
+
+  function renderDayPlan() {
+    const pred = appState.predictions;
+    if (!pred) {
+      dom.dayplanWakeBadge.classList.add('hidden');
+      dom.dayplanSourceMeta.textContent = '';
+      dom.napTimerBtn.classList.remove('is-running');
+      dom.napTimerLabel.textContent = 'Nickerchen starten';
+      dom.dayplanTimeline.innerHTML = '<div class="empty-state">Prognose wird vorbereitet…</div>';
+      return;
+    }
+
+    // Morning wake badge
+    if (pred.morning_wake) {
+      dom.dayplanWakeBadge.textContent = `Aufgewacht ${formatTimeHHMM(pred.morning_wake)}`;
+      dom.dayplanWakeBadge.classList.remove('hidden');
+    } else {
+      dom.dayplanWakeBadge.classList.add('hidden');
+    }
+
+    // Meta line: age + learned/age-based source
+    const metaParts = [];
+    if (pred.baby_age_months != null) {
+      metaParts.push(`${Math.round(pred.baby_age_months * 10) / 10} Mon.`);
+    }
+    if (pred.source === 'hybrid' && pred.learned_days > 0) {
+      metaParts.push(`Gelernt (${pred.learned_days} ${pred.learned_days === 1 ? 'Tag' : 'Tage'})`);
+    } else {
+      metaParts.push('Alters-Richtwert');
+    }
+    dom.dayplanSourceMeta.textContent = metaParts.join(' · ');
+
+    // Live nap timer button state
+    const activeNap = pred.active_nap || null;
+    if (activeNap) {
+      const startMs = new Date(activeNap.start).getTime();
+      const elapsedMin = !Number.isNaN(startMs)
+        ? Math.max(1, Math.round((Date.now() - startMs) / 60000))
+        : Math.max(1, Math.round(activeNap.duration_min || 1));
+      dom.napTimerBtn.classList.add('is-running');
+      dom.napTimerLabel.textContent = `Nickerchen läuft · ${elapsedMin} Min. · Stoppen`;
+    } else {
+      dom.napTimerBtn.classList.remove('is-running');
+      dom.napTimerLabel.textContent = 'Nickerchen starten';
+    }
+
+    // Build vertical timeline
+    dom.dayplanTimeline.innerHTML = '';
+    const completed = pred.completed_naps || [];
+    const upcoming = pred.predicted_naps || [];
+    const bedtime = extractBedtimeInfo(pred);
+    const todayStr = formatDateIso(new Date());
+    const isToday = pred.date === todayStr;
+
+    let napIndex = 0;
+
+    // 1. Completed naps
+    for (const nap of completed) {
+      napIndex += 1;
+      const isManual = Boolean(nap.is_manual || nap.source === 'manual' || nap.manual_nap_id != null || nap.nap_id != null);
+      const row = document.createElement('div');
+      row.className = `dayplan-row${isManual ? ' is-clickable' : ''}`;
+      row.setAttribute('role', 'listitem');
+
+      const left = document.createElement('div');
+      left.className = 'dayplan-row-left';
+
+      const icon = document.createElement('span');
+      icon.className = 'dayplan-icon icon-done';
+      icon.textContent = '✓';
+
+      const info = document.createElement('div');
+      info.className = 'dayplan-info';
+
+      const title = document.createElement('span');
+      title.className = 'dayplan-title';
+      title.textContent = `${napIndex}. Nickerchen`;
+      if (nap.note) {
+        const chip = document.createElement('span');
+        chip.className = 'dayplan-note-chip';
+        chip.textContent = nap.note;
+        title.appendChild(chip);
+      } else if (!isManual) {
+        const chip = document.createElement('span');
+        chip.className = 'dayplan-note-chip';
+        chip.textContent = 'Socke';
+        title.appendChild(chip);
+      }
+
+      const time = document.createElement('span');
+      time.className = 'dayplan-time mono';
+      time.textContent = `${formatTimeHHMM(nap.start)} – ${formatTimeHHMM(nap.end)}`;
+
+      info.appendChild(title);
+      info.appendChild(time);
+      left.appendChild(icon);
+      left.appendChild(info);
+
+      const right = document.createElement('div');
+      right.className = 'dayplan-row-right';
+
+      const dur = document.createElement('span');
+      dur.className = 'dayplan-dur-pill mono';
+      dur.textContent = formatDurationMin(nap.duration_min);
+      right.appendChild(dur);
+
+      if (isManual) {
+        const editBtn = document.createElement('button');
+        editBtn.type = 'button';
+        editBtn.className = 'dayplan-edit-btn';
+        editBtn.title = 'Nickerchen bearbeiten';
+        editBtn.setAttribute('aria-label', 'Nickerchen bearbeiten');
+        editBtn.innerHTML = '<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 20h9"/><path d="M16.5 3.5a2.121 2.121 0 0 1 3 3L7 19l-4 1 1-4L16.5 3.5z"/></svg>';
+        editBtn.addEventListener('click', (ev) => {
+          ev.stopPropagation();
+          openNapModal(nap);
+        });
+        right.appendChild(editBtn);
+
+        row.addEventListener('click', () => openNapModal(nap));
+      }
+
+      row.appendChild(left);
+      row.appendChild(right);
+      dom.dayplanTimeline.appendChild(row);
+    }
+
+    // 2. Active live nap
+    if (activeNap) {
+      napIndex += 1;
+      const startMs = new Date(activeNap.start).getTime();
+      const elapsedMin = !Number.isNaN(startMs)
+        ? Math.max(1, Math.round((Date.now() - startMs) / 60000))
+        : Math.max(1, Math.round(activeNap.duration_min || 1));
+
+      const row = document.createElement('div');
+      row.className = 'dayplan-row is-active is-clickable';
+      row.setAttribute('role', 'listitem');
+
+      const left = document.createElement('div');
+      left.className = 'dayplan-row-left';
+
+      const icon = document.createElement('span');
+      icon.className = 'dayplan-icon icon-active';
+      icon.textContent = '●';
+
+      const info = document.createElement('div');
+      info.className = 'dayplan-info';
+
+      const title = document.createElement('span');
+      title.className = 'dayplan-title';
+      title.textContent = `${napIndex}. Nickerchen läuft`;
+      if (activeNap.note) {
+        const chip = document.createElement('span');
+        chip.className = 'dayplan-note-chip';
+        chip.textContent = activeNap.note;
+        title.appendChild(chip);
+      }
+
+      const time = document.createElement('span');
+      time.className = 'dayplan-time mono';
+      time.textContent = `seit ${formatTimeHHMM(activeNap.start)} Uhr`;
+
+      info.appendChild(title);
+      info.appendChild(time);
+      left.appendChild(icon);
+      left.appendChild(info);
+
+      const right = document.createElement('div');
+      right.className = 'dayplan-row-right';
+
+      const dur = document.createElement('span');
+      dur.className = 'dayplan-dur-pill mono';
+      dur.textContent = `${elapsedMin} Min.`;
+      right.appendChild(dur);
+
+      const editBtn = document.createElement('button');
+      editBtn.type = 'button';
+      editBtn.className = 'dayplan-edit-btn';
+      editBtn.title = 'Laufendes Nickerchen bearbeiten';
+      editBtn.setAttribute('aria-label', 'Laufendes Nickerchen bearbeiten');
+      editBtn.innerHTML = '<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 20h9"/><path d="M16.5 3.5a2.121 2.121 0 0 1 3 3L7 19l-4 1 1-4L16.5 3.5z"/></svg>';
+      editBtn.addEventListener('click', (ev) => {
+        ev.stopPropagation();
+        openNapModal(activeNap);
+      });
+      right.appendChild(editBtn);
+
+      row.addEventListener('click', () => openNapModal(activeNap));
+      row.appendChild(left);
+      row.appendChild(right);
+      dom.dayplanTimeline.appendChild(row);
+    }
+
+    // 3. Upcoming predicted naps
+    for (const p of upcoming) {
+      const num = p.nap_number ?? p.index ?? (++napIndex);
+      const row = document.createElement('div');
+      row.className = 'dayplan-row is-predicted';
+      row.setAttribute('role', 'listitem');
+
+      const left = document.createElement('div');
+      left.className = 'dayplan-row-left';
+
+      const icon = document.createElement('span');
+      icon.className = 'dayplan-icon icon-predict';
+      icon.textContent = String(num);
+
+      const info = document.createElement('div');
+      info.className = 'dayplan-info';
+
+      const title = document.createElement('span');
+      title.className = 'dayplan-title';
+      title.textContent = `${num}. Nickerchen (Prognose)`;
+
+      const time = document.createElement('span');
+      time.className = 'dayplan-time mono';
+      time.textContent = `ca. ${formatTimeHHMM(p.start)} – ${formatTimeHHMM(p.end)} (${Math.round(p.duration_min)} Min.)`;
+
+      info.appendChild(title);
+      info.appendChild(time);
+      left.appendChild(icon);
+      left.appendChild(info);
+
+      const right = document.createElement('div');
+      right.className = 'dayplan-row-right';
+
+      const cd = isToday ? formatCountdown(p.start) : '';
+      if (cd) {
+        const cdBadge = document.createElement('span');
+        cdBadge.className = 'dayplan-countdown mono';
+        cdBadge.textContent = cd;
+        right.appendChild(cdBadge);
+      }
+
+      row.appendChild(left);
+      row.appendChild(right);
+      dom.dayplanTimeline.appendChild(row);
+    }
+
+    // 4. Predicted bedtime
+    if (bedtime) {
+      const row = document.createElement('div');
+      row.className = 'dayplan-row is-bedtime';
+      row.setAttribute('role', 'listitem');
+
+      const left = document.createElement('div');
+      left.className = 'dayplan-row-left';
+
+      const icon = document.createElement('span');
+      icon.className = 'dayplan-icon icon-bedtime';
+      icon.textContent = '🌙';
+
+      const info = document.createElement('div');
+      info.className = 'dayplan-info';
+
+      const title = document.createElement('span');
+      title.className = 'dayplan-title';
+      title.textContent = 'Schlafenszeit';
+
+      const time = document.createElement('span');
+      time.className = 'dayplan-time mono';
+      time.textContent = `ca. ${formatTimeHHMM(bedtime.time)} Uhr`;
+
+      info.appendChild(title);
+      info.appendChild(time);
+      left.appendChild(icon);
+      left.appendChild(info);
+
+      const right = document.createElement('div');
+      right.className = 'dayplan-row-right';
+
+      const cd = isToday ? formatCountdown(bedtime.time) : '';
+      if (cd) {
+        const cdBadge = document.createElement('span');
+        cdBadge.className = 'dayplan-countdown mono';
+        cdBadge.textContent = cd;
+        right.appendChild(cdBadge);
+      }
+
+      row.appendChild(left);
+      row.appendChild(right);
+      dom.dayplanTimeline.appendChild(row);
+    }
+
+    if (dom.dayplanTimeline.children.length === 0) {
+      dom.dayplanTimeline.innerHTML = '<div class="empty-state">Noch keine Nickerchen für diesen Tag.</div>';
+    }
   }
 
   // =========================================================================
@@ -586,7 +988,6 @@
         'stroke-linecap': 'round'
       }));
 
-      // Avoid crowding right before 12 o'clock if the last label is only 1h from top
       const tooCloseToTop = h > 0 && (windowHours - h) < 1.5 && windowHours > 12;
       if (isMajor && !tooCloseToTop) {
         const labelR = R + baseStroke / 2 + 23;
@@ -615,7 +1016,7 @@
     // 4. Sleep State Arc Segments
     const segments = data.segments || [];
     const segGroup = createSvgEl('g', { class: 'ring-segments' });
-    const hasSelection = appState.selectedSegId != null;
+    const hasSelection = appState.selectedSegId != null || appState.selectedPrediction != null;
 
     for (const seg of segments) {
       const startMin = Number(seg.start_offset_min ?? 0);
@@ -624,7 +1025,7 @@
 
       const startDeg = minToDeg(startMin);
       const endDeg = minToDeg(endMin);
-      const isSelected = hasSelection && String(seg.id) === String(appState.selectedSegId);
+      const isSelected = appState.selectedSegId != null && String(seg.id) === String(appState.selectedSegId);
       const meta = getStateMeta(seg.state);
 
       const path = createSvgEl('path', {
@@ -656,6 +1057,155 @@
     }
     svg.appendChild(segGroup);
 
+    // 4b. Predicted Naps (dashed arcs in 24h-Tag mode) & Bedtime Marker (both 24h & upcoming Night)
+    let hasPredictionVisuals = false;
+    const pred = appState.predictions;
+
+    if (pred && data.mode === 'day24' && pred.date === data.date) {
+      const predNaps = pred.predicted_naps || [];
+      if (predNaps.length > 0) {
+        hasPredictionVisuals = true;
+        const predGroup = createSvgEl('g', { class: 'ring-predictions' });
+
+        for (const p of predNaps) {
+          const pStart = Number(p.start_offset_min ?? 0);
+          const pEnd = Number(p.end_offset_min ?? pStart);
+          if (pEnd <= pStart || pEnd > totalMin) continue;
+
+          const startDeg = minToDeg(pStart);
+          const endDeg = minToDeg(pEnd);
+          const predNum = p.nap_number ?? p.index ?? 1;
+          const isSelectedPred = appState.selectedPrediction &&
+            appState.selectedPrediction.type === 'nap' &&
+            (appState.selectedPrediction.nap_number ?? appState.selectedPrediction.index) === predNum;
+
+          const arc = createSvgEl('path', {
+            d: describeArc(cx, cy, R, startDeg, endDeg),
+            fill: 'none',
+            stroke: 'var(--state-predict)',
+            'stroke-width': isSelectedPred ? 28 : 22,
+            'stroke-dasharray': '6 5',
+            'stroke-linecap': 'butt',
+            opacity: isSelectedPred ? 0.95 : (hasSelection ? 0.42 : 0.75),
+            class: 'predict-arc',
+            tabindex: '0',
+            role: 'button',
+            'aria-label': `Prognose ${predNum}. Nickerchen, ca. ${formatTimeHHMM(p.start)} bis ${formatTimeHHMM(p.end)}`
+          });
+
+          const onSelectPred = (ev) => {
+            ev.stopPropagation();
+            selectPrediction({ type: 'nap', nap_number: predNum, ...p });
+          };
+          arc.addEventListener('click', onSelectPred);
+          arc.addEventListener('keydown', (ev) => {
+            if (ev.key === 'Enter' || ev.key === ' ') {
+              ev.preventDefault();
+              onSelectPred(ev);
+            }
+          });
+          predGroup.appendChild(arc);
+
+          // Subtle ~HH:MM label just inside the ring
+          const midDeg = (startDeg + endDeg) / 2;
+          const lblPos = polarToCartesian(cx, cy, R - baseStroke / 2 - 17, midDeg);
+          const lbl = createSvgEl('text', {
+            x: lblPos.x.toFixed(2),
+            y: lblPos.y.toFixed(2),
+            'text-anchor': 'middle',
+            'dominant-baseline': 'central',
+            class: 'predict-label',
+            'pointer-events': 'none'
+          });
+          lbl.textContent = `~${formatTimeHHMM(p.start)}`;
+          predGroup.appendChild(lbl);
+        }
+        svg.appendChild(predGroup);
+      }
+    }
+
+    // Bedtime Marker (🌙 ~19:30) on 24h-Tag mode AND upcoming Night mode
+    const bedtime = extractBedtimeInfo(pred);
+    if (bedtime && bedtime.time && data.window_start && data.window_end) {
+      let btOffsetMin = null;
+      if (data.mode === 'day24' && pred.date === data.date && bedtime.offset_min != null) {
+        btOffsetMin = bedtime.offset_min;
+      } else if (data.mode === 'night') {
+        const winStartMs = new Date(data.window_start).getTime();
+        const winEndMs = new Date(data.window_end).getTime();
+        const btMs = new Date(bedtime.time).getTime();
+        if (!Number.isNaN(btMs) && btMs >= winStartMs && btMs <= winEndMs) {
+          btOffsetMin = (btMs - winStartMs) / 60000;
+        }
+      }
+
+      if (btOffsetMin != null && btOffsetMin >= 0 && btOffsetMin <= totalMin) {
+        hasPredictionVisuals = true;
+        const btDeg = minToDeg(btOffsetMin);
+        const btPin = polarToCartesian(cx, cy, R, btDeg);
+        const btInner = polarToCartesian(cx, cy, R - baseStroke / 2 - 21, btDeg);
+        const isSelectedBt = appState.selectedPrediction && appState.selectedPrediction.type === 'bedtime';
+
+        const btGroup = createSvgEl('g', {
+          class: 'bedtime-marker-group',
+          role: 'button',
+          tabindex: '0',
+          'aria-label': `Prognostizierte Schlafenszeit ca. ${formatTimeHHMM(bedtime.time)}`
+        });
+
+        btGroup.appendChild(createSvgEl('circle', {
+          cx: btPin.x.toFixed(2),
+          cy: btPin.y.toFixed(2),
+          r: isSelectedBt ? 6.5 : 5,
+          fill: 'var(--wake-pin-bg)',
+          stroke: 'var(--state-bedtime)',
+          'stroke-width': isSelectedBt ? 2.8 : 2.2
+        }));
+
+        const pillW = 54;
+        const pillH = 17;
+        btGroup.appendChild(createSvgEl('rect', {
+          x: (btInner.x - pillW / 2).toFixed(2),
+          y: (btInner.y - pillH / 2).toFixed(2),
+          width: pillW,
+          height: pillH,
+          rx: 7,
+          fill: 'var(--wake-label-bg)',
+          stroke: 'var(--state-bedtime)',
+          'stroke-width': isSelectedBt ? 1.5 : 1,
+          'stroke-dasharray': '3 2'
+        }));
+
+        const btTxt = createSvgEl('text', {
+          x: btInner.x.toFixed(2),
+          y: btInner.y.toFixed(2),
+          'text-anchor': 'middle',
+          'dominant-baseline': 'central',
+          class: 'bedtime-marker-label'
+        });
+        btTxt.textContent = `🌙 ~${formatTimeHHMM(bedtime.time)}`;
+        btGroup.appendChild(btTxt);
+
+        const onSelectBt = (ev) => {
+          ev.stopPropagation();
+          selectPrediction({ type: 'bedtime', ...bedtime });
+        };
+        btGroup.addEventListener('click', onSelectBt);
+        btGroup.addEventListener('keydown', (ev) => {
+          if (ev.key === 'Enter' || ev.key === ' ') {
+            ev.preventDefault();
+            onSelectBt(ev);
+          }
+        });
+
+        svg.appendChild(btGroup);
+      }
+    }
+
+    if (dom.legendPredict) {
+      dom.legendPredict.classList.toggle('hidden', !(data.mode === 'day24' || hasPredictionVisuals));
+    }
+
     // 5. Automatic Wake-Up Markers with non-overlapping time labels
     const wakeEvents = data.wake_events || [];
     if (wakeEvents.length > 0) {
@@ -675,7 +1225,6 @@
         };
       }).sort((a, b) => a.anchorDeg - b.anchorDeg);
 
-      // Gentle angular collision avoidance so labels never overlap
       const minGapDeg = 22;
       for (let pass = 0; pass < 3; pass++) {
         for (let i = 1; i < markers.length; i++) {
@@ -690,7 +1239,7 @@
 
       for (const m of markers) {
         const w = m.wake;
-        const isSelected = hasSelection && String(w.id) === String(appState.selectedSegId);
+        const isSelected = appState.selectedSegId != null && String(w.id) === String(appState.selectedSegId);
         const g = createSvgEl('g', {
           class: 'wake-marker-group',
           role: 'button',
@@ -700,11 +1249,10 @@
 
         const pinPos = polarToCartesian(cx, cy, R, m.anchorDeg);
         const outerEdge = polarToCartesian(cx, cy, R + baseStroke / 2 + 2, m.anchorDeg);
-        const labelR = R - baseStroke / 2 - 19; // Place compact wake time just INSIDE the ring so it never collides with outer hour labels!
+        const labelR = R - baseStroke / 2 - 19;
         const innerTickStart = polarToCartesian(cx, cy, R - baseStroke / 2 - 1, m.anchorDeg);
         const labelPos = polarToCartesian(cx, cy, labelR, m.labelDeg);
 
-        // Subtle radial leader inside ring
         g.appendChild(createSvgEl('line', {
           x1: innerTickStart.x.toFixed(2),
           y1: innerTickStart.y.toFixed(2),
@@ -715,7 +1263,6 @@
           opacity: isSelected ? 0.95 : 0.65
         }));
 
-        // Crisp amber pin on the ring
         g.appendChild(createSvgEl('circle', {
           cx: pinPos.x.toFixed(2),
           cy: pinPos.y.toFixed(2),
@@ -725,7 +1272,6 @@
           'stroke-width': isSelected ? 3 : 2.4
         }));
 
-        // Outer subtle highlight dot
         g.appendChild(createSvgEl('circle', {
           cx: outerEdge.x.toFixed(2),
           cy: outerEdge.y.toFixed(2),
@@ -733,7 +1279,6 @@
           fill: 'var(--state-awake-hi)'
         }));
 
-        // Time badge inside ring
         const timeStr = formatTimeHHMM(w.start);
         const pillW = 38;
         const pillH = 16;
@@ -807,32 +1352,65 @@
 
     // Clicking empty SVG background clears selection
     svg.onclick = () => {
-      if (appState.selectedSegId != null) {
+      if (appState.selectedSegId != null || appState.selectedPrediction != null) {
         clearSegmentSelection();
       }
     };
   }
 
   function renderCenterReadout(data) {
+    // 1. Selected Prediction Arc or Bedtime Marker
+    if (appState.selectedPrediction) {
+      const p = appState.selectedPrediction;
+      dom.centerDefault.classList.add('hidden');
+      dom.centerSelected.classList.remove('hidden');
+      dom.centerDismissWakeBtn.classList.add('hidden');
+      dom.centerEditNapBtn.classList.add('hidden');
+
+      dom.selectedStateBadge.className = 'center-state-tag tag-predict';
+      if (p.type === 'bedtime') {
+        dom.selectedStateBadge.textContent = 'Prognose · Schlafenszeit';
+        dom.selectedTimeRange.textContent = `🌙 ca. ${formatTimeHHMM(p.time)}`;
+        dom.selectedDuration.textContent = formatCountdown(p.time) || 'Bettzeit';
+        dom.selectedVitals.textContent = 'Geschätzt aus Tagesverlauf';
+      } else {
+        dom.selectedStateBadge.textContent = `Prognose · ${p.nap_number}. Nickerchen`;
+        dom.selectedTimeRange.textContent = `ca. ${formatTimeHHMM(p.start)} – ${formatTimeHHMM(p.end)}`;
+        dom.selectedDuration.textContent = `ca. ${formatDurationMin(p.duration_min)}`;
+        dom.selectedVitals.textContent = formatCountdown(p.start) || 'Geplantes Nickerchen';
+      }
+      return;
+    }
+
+    // 2. Selected Sleep/Wake Segment
     const selected = findSegmentById(appState.selectedSegId);
     if (selected) {
       const meta = getStateMeta(selected.state);
+      const isManual = Boolean(selected.is_manual || selected.source === 'manual' || selected.manual_nap_id != null || selected.nap_id != null);
       dom.centerDefault.classList.add('hidden');
       dom.centerSelected.classList.remove('hidden');
 
-      dom.selectedStateBadge.textContent = meta.label;
+      dom.selectedStateBadge.textContent = isManual ? 'Manuelles Nickerchen' : meta.label;
       dom.selectedStateBadge.className = `center-state-tag ${meta.tagClass}`;
       dom.selectedTimeRange.textContent = `${formatTimeHHMM(selected.start)} – ${formatTimeHHMM(selected.end)}`;
       dom.selectedDuration.textContent = formatDurationMin(selected.duration_min);
 
-      const vitalsParts = [];
-      if (selected.avg_hr != null) vitalsParts.push(`Ø ${Math.round(selected.avg_hr)} BPM`);
-      if (selected.min_spo2 != null) vitalsParts.push(`Min. ${Math.round(selected.min_spo2)}% SpO₂`);
-      else if (selected.avg_spo2 != null) vitalsParts.push(`Ø ${Math.round(selected.avg_spo2)}% SpO₂`);
-      dom.selectedVitals.textContent = vitalsParts.join(' · ') || 'Keine Vitalwerte';
+      if (isManual) {
+        dom.selectedVitals.textContent = selected.note ? `Notiz: ${selected.note}` : 'Manuell eingetragen';
+      } else {
+        const vitalsParts = [];
+        if (selected.avg_hr != null) vitalsParts.push(`Ø ${Math.round(selected.avg_hr)} BPM`);
+        if (selected.min_spo2 != null) vitalsParts.push(`Min. ${Math.round(selected.min_spo2)}% SpO₂`);
+        else if (selected.avg_spo2 != null) vitalsParts.push(`Ø ${Math.round(selected.avg_spo2)}% SpO₂`);
+        dom.selectedVitals.textContent = vitalsParts.join(' · ') || 'Keine Vitalwerte';
+      }
+
+      dom.centerDismissWakeBtn.classList.toggle('hidden', selected.state !== 'awake');
+      dom.centerEditNapBtn.classList.toggle('hidden', !isManual);
       return;
     }
 
+    // 3. Default Summary View
     dom.centerSelected.classList.add('hidden');
     dom.centerDefault.classList.remove('hidden');
 
@@ -851,6 +1429,17 @@
     dom.centerLongestStretch.textContent = `Längste Phase: ${formatDurationMin(summary.longest_stretch_min)}`;
   }
 
+  function selectPrediction(predObj) {
+    appState.selectedSegId = null;
+    appState.selectedPrediction = predObj;
+    if (appState.windowData) {
+      renderSleepCircle(appState.windowData);
+      renderCenterReadout(appState.windowData);
+      renderWakeEventsList(appState.windowData);
+      updateZoomControlsUI();
+    }
+  }
+
   function toggleSegmentSelection(segId) {
     if (String(appState.selectedSegId) === String(segId)) {
       clearSegmentSelection();
@@ -860,6 +1449,7 @@
   }
 
   function selectSegmentAndFocus(segId, { focusChart = false } = {}) {
+    appState.selectedPrediction = null;
     appState.selectedSegId = segId;
     if (focusChart) {
       appState.chartZoom = 'selected';
@@ -875,6 +1465,7 @@
 
   function clearSegmentSelection() {
     appState.selectedSegId = null;
+    appState.selectedPrediction = null;
     if (appState.chartZoom === 'selected') {
       appState.chartZoom = 'all';
     }
@@ -888,7 +1479,7 @@
   }
 
   // =========================================================================
-  // Summary & Wake Events List
+  // Summary, Wake Events List & False-Wake Dismiss / Restore
   // =========================================================================
 
   function renderSummary(data) {
@@ -917,6 +1508,38 @@
     }
   }
 
+  async function dismissWakeEvent(wake) {
+    if (!wake || !wake.start || !wake.end) return;
+    try {
+      await apiFetch('/api/wake-overrides', {
+        method: 'POST',
+        body: JSON.stringify({
+          start: wake.start,
+          end: wake.end,
+          override_state: 'light',
+          reason: 'false_wake',
+          note: 'Als Schlaf markiert'
+        })
+      });
+      appState.selectedSegId = null;
+      await refreshAllData({ preserveSelection: false });
+    } catch (err) {
+      console.error('Fehler beim Entfernen der Wachphase:', err);
+    }
+  }
+
+  async function restoreWakeOverride(overrideId) {
+    if (overrideId == null) return;
+    try {
+      await apiFetch(`/api/wake-overrides/${encodeURIComponent(overrideId)}`, {
+        method: 'DELETE'
+      });
+      await refreshAllData({ preserveSelection: false });
+    } catch (err) {
+      console.error('Fehler beim Wiederherstellen der Wachphase:', err);
+    }
+  }
+
   function renderWakeEventsList(data) {
     const wakes = data.wake_events || [];
     dom.wakeCountBadge.textContent = String(wakes.length);
@@ -927,50 +1550,258 @@
       empty.className = 'empty-state';
       empty.textContent = 'Durchgeschlafen – keine Wachphasen in diesem Zeitraum erkannt.';
       dom.wakeEventsList.appendChild(empty);
+    } else {
+      for (const w of wakes) {
+        const isSelected = appState.selectedSegId != null && String(w.id) === String(appState.selectedSegId);
+        const item = document.createElement('div');
+        item.className = `wake-item${isSelected ? ' active' : ''}`;
+        item.setAttribute('role', 'listitem');
+        item.tabIndex = 0;
+
+        const top = document.createElement('div');
+        top.className = 'wake-item-top';
+
+        const timeSpan = document.createElement('span');
+        timeSpan.className = 'wake-item-time mono';
+        timeSpan.textContent = `${formatTimeHHMM(w.start)} – ${formatTimeHHMM(w.end)}`;
+
+        const durSpan = document.createElement('span');
+        durSpan.className = 'wake-item-duration mono';
+        durSpan.textContent = formatDurationMin(w.duration_min);
+
+        top.appendChild(timeSpan);
+        top.appendChild(durSpan);
+
+        const footer = document.createElement('div');
+        footer.className = 'wake-item-footer';
+
+        const meta = document.createElement('div');
+        meta.className = 'wake-item-meta mono';
+        const parts = [];
+        if (w.avg_hr != null) parts.push(`Puls ${Math.round(w.avg_hr)}`);
+        if (w.min_spo2 != null) parts.push(`SpO₂ ${Math.round(w.min_spo2)}%`);
+        if (w.max_movement != null) parts.push(`Bewegung ${Math.round(w.max_movement)}`);
+        meta.textContent = parts.join(' · ') || 'Wachphase erkannt';
+
+        const dismissBtn = document.createElement('button');
+        dismissBtn.type = 'button';
+        dismissBtn.className = 'wake-dismiss-btn';
+        dismissBtn.title = 'Falsche Wachphase entfernen (als Schlaf werten)';
+        dismissBtn.textContent = '✓ War Schlaf';
+        dismissBtn.addEventListener('click', (ev) => {
+          ev.stopPropagation();
+          dismissBtn.disabled = true;
+          dismissWakeEvent(w);
+        });
+
+        footer.appendChild(meta);
+        footer.appendChild(dismissBtn);
+
+        item.appendChild(top);
+        item.appendChild(footer);
+
+        const onToggle = () => {
+          if (String(appState.selectedSegId) === String(w.id)) {
+            clearSegmentSelection();
+          } else {
+            selectSegmentAndFocus(w.id, { focusChart: true });
+          }
+        };
+        item.addEventListener('click', onToggle);
+        item.addEventListener('keydown', (ev) => {
+          if (ev.key === 'Enter' || ev.key === ' ') {
+            ev.preventDefault();
+            onToggle();
+          }
+        });
+
+        dom.wakeEventsList.appendChild(item);
+      }
+    }
+
+    renderIgnoredWakes(data.ignored_wakes || []);
+  }
+
+  function renderIgnoredWakes(ignoredList) {
+    if (!ignoredList || ignoredList.length === 0) {
+      dom.ignoredWakesSection.classList.add('hidden');
+      dom.ignoredWakesList.innerHTML = '';
+      appState.ignoredWakesExpanded = false;
       return;
     }
 
-    for (const w of wakes) {
-      const isSelected = appState.selectedSegId != null && String(w.id) === String(appState.selectedSegId);
-      const btn = document.createElement('button');
-      btn.type = 'button';
-      btn.className = `wake-item${isSelected ? ' active' : ''}`;
-      btn.setAttribute('role', 'listitem');
+    dom.ignoredWakesSection.classList.remove('hidden');
+    const count = ignoredList.length;
+    dom.ignoredWakesSummary.textContent = `${count} ignorierte ${count === 1 ? 'Wachphase' : 'Wachphasen'} · Wiederherstellen`;
+    dom.ignoredWakesToggle.setAttribute('aria-expanded', appState.ignoredWakesExpanded ? 'true' : 'false');
+    dom.ignoredWakesList.classList.toggle('hidden', !appState.ignoredWakesExpanded);
 
-      const top = document.createElement('div');
-      top.className = 'wake-item-top';
+    dom.ignoredWakesList.innerHTML = '';
+    for (const iw of ignoredList) {
+      const row = document.createElement('div');
+      row.className = 'ignored-wake-row';
 
-      const timeSpan = document.createElement('span');
-      timeSpan.className = 'wake-item-time mono';
-      timeSpan.textContent = `${formatTimeHHMM(w.start)} – ${formatTimeHHMM(w.end)}`;
+      const info = document.createElement('span');
+      info.className = 'mono';
+      const durTxt = iw.duration_min != null ? ` (${formatDurationMin(iw.duration_min)})` : '';
+      info.textContent = `${formatTimeHHMM(iw.start)} – ${formatTimeHHMM(iw.end)}${durTxt}`;
 
-      const durSpan = document.createElement('span');
-      durSpan.className = 'wake-item-duration mono';
-      durSpan.textContent = formatDurationMin(w.duration_min);
-
-      top.appendChild(timeSpan);
-      top.appendChild(durSpan);
-
-      const meta = document.createElement('div');
-      meta.className = 'wake-item-meta mono';
-      const parts = [];
-      if (w.avg_hr != null) parts.push(`Puls ${Math.round(w.avg_hr)}`);
-      if (w.min_spo2 != null) parts.push(`SpO₂ ${Math.round(w.min_spo2)}%`);
-      if (w.max_movement != null) parts.push(`Bewegung ${Math.round(w.max_movement)}`);
-      meta.textContent = parts.join(' · ') || 'Wachphase erkannt';
-
-      btn.appendChild(top);
-      btn.appendChild(meta);
-
-      btn.addEventListener('click', () => {
-        if (String(appState.selectedSegId) === String(w.id)) {
-          clearSegmentSelection();
-        } else {
-          selectSegmentAndFocus(w.id, { focusChart: true });
-        }
+      const restoreBtn = document.createElement('button');
+      restoreBtn.type = 'button';
+      restoreBtn.className = 'ignored-restore-btn';
+      restoreBtn.textContent = 'Wiederherstellen';
+      const ovId = iw.override_id ?? iw.id;
+      restoreBtn.addEventListener('click', () => {
+        restoreBtn.disabled = true;
+        restoreWakeOverride(ovId);
       });
 
-      dom.wakeEventsList.appendChild(btn);
+      row.appendChild(info);
+      row.appendChild(restoreBtn);
+      dom.ignoredWakesList.appendChild(row);
+    }
+  }
+
+  // =========================================================================
+  // Live Nap Timer & Manual Nap Modal (Add / Edit / Delete)
+  // =========================================================================
+
+  async function handleNapTimerClick() {
+    const activeNap = appState.predictions && appState.predictions.active_nap;
+    dom.napTimerBtn.disabled = true;
+    try {
+      const nowIso = formatIsoLocal(new Date());
+      if (activeNap) {
+        const napId = activeNap.manual_nap_id ?? activeNap.nap_id ?? activeNap.id;
+        await apiFetch(`/api/naps/${encodeURIComponent(napId)}`, {
+          method: 'PUT',
+          body: JSON.stringify({ end: nowIso })
+        });
+      } else {
+        await apiFetch('/api/naps', {
+          method: 'POST',
+          body: JSON.stringify({ start: nowIso, end: null, note: '' })
+        });
+      }
+      await refreshAllData({ preserveSelection: false });
+    } catch (err) {
+      console.error('Fehler beim Nickerchen-Timer:', err);
+    } finally {
+      dom.napTimerBtn.disabled = false;
+    }
+  }
+
+  function showNapStatus(msg, isError = true) {
+    dom.napModalStatus.textContent = msg;
+    dom.napModalStatus.className = `settings-status ${isError ? 'is-error' : 'is-ok'}`;
+    dom.napModalStatus.classList.remove('hidden');
+  }
+
+  function hideNapStatus() {
+    dom.napModalStatus.classList.add('hidden');
+  }
+
+  function syncQuickChipsUI() {
+    const val = dom.napNote.value.trim().toLowerCase();
+    dom.napQuickChips.querySelectorAll('.quick-chip').forEach((chip) => {
+      chip.classList.toggle('active', chip.dataset.chip.toLowerCase() === val);
+    });
+  }
+
+  function openNapModal(napToEdit = null) {
+    hideNapStatus();
+    appState.editingNap = napToEdit || null;
+
+    if (napToEdit) {
+      dom.napModalTitle.textContent = 'Nickerchen bearbeiten';
+      const st = new Date(napToEdit.start);
+      const en = napToEdit.end ? new Date(napToEdit.end) : null;
+      dom.napDate.value = !Number.isNaN(st.getTime()) ? formatDateIso(st) : getPredictionDate();
+      dom.napStart.value = !Number.isNaN(st.getTime()) ? `${pad2(st.getHours())}:${pad2(st.getMinutes())}` : '';
+      dom.napEnd.value = (en && !Number.isNaN(en.getTime()) && !napToEdit.is_active)
+        ? `${pad2(en.getHours())}:${pad2(en.getMinutes())}`
+        : '';
+      dom.napNote.value = napToEdit.note || '';
+      dom.deleteNapBtn.classList.remove('hidden');
+    } else {
+      dom.napModalTitle.textContent = 'Nickerchen hinzufügen';
+      const now = new Date();
+      const startDef = new Date(now.getTime() - 45 * 60000);
+      dom.napDate.value = getPredictionDate();
+      dom.napStart.value = `${pad2(startDef.getHours())}:${pad2(startDef.getMinutes())}`;
+      dom.napEnd.value = `${pad2(now.getHours())}:${pad2(now.getMinutes())}`;
+      dom.napNote.value = '';
+      dom.deleteNapBtn.classList.add('hidden');
+    }
+
+    syncQuickChipsUI();
+    dom.napModal.classList.remove('hidden');
+  }
+
+  function closeNapModal() {
+    dom.napModal.classList.add('hidden');
+    appState.editingNap = null;
+  }
+
+  async function handleSaveNap(ev) {
+    ev.preventDefault();
+    hideNapStatus();
+
+    const dateStr = dom.napDate.value;
+    const startTime = dom.napStart.value;
+    const endTime = dom.napEnd.value;
+    const note = dom.napNote.value.trim();
+
+    if (!dateStr || !startTime) {
+      showNapStatus('Bitte Datum und Beginn angeben.');
+      return;
+    }
+
+    const startIso = `${dateStr}T${startTime}:00`;
+    let endIso = endTime ? `${dateStr}T${endTime}:00` : null;
+
+    if (endIso && new Date(endIso) <= new Date(startIso)) {
+      showNapStatus('Die Endzeit muss nach der Startzeit liegen.');
+      return;
+    }
+
+    dom.saveNapBtn.disabled = true;
+    try {
+      if (appState.editingNap) {
+        const napId = appState.editingNap.manual_nap_id ?? appState.editingNap.nap_id ?? appState.editingNap.id;
+        await apiFetch(`/api/naps/${encodeURIComponent(napId)}`, {
+          method: 'PUT',
+          body: JSON.stringify({ start: startIso, end: endIso, note })
+        });
+      } else {
+        await apiFetch('/api/naps', {
+          method: 'POST',
+          body: JSON.stringify({ start: startIso, end: endIso, note })
+        });
+      }
+      closeNapModal();
+      await refreshAllData({ preserveSelection: false });
+    } catch (err) {
+      showNapStatus(`Speichern fehlgeschlagen: ${err.message}`);
+    } finally {
+      dom.saveNapBtn.disabled = false;
+    }
+  }
+
+  async function handleDeleteNap() {
+    if (!appState.editingNap) return;
+    const napId = appState.editingNap.manual_nap_id ?? appState.editingNap.nap_id ?? appState.editingNap.id;
+    dom.deleteNapBtn.disabled = true;
+    try {
+      await apiFetch(`/api/naps/${encodeURIComponent(napId)}`, {
+        method: 'DELETE'
+      });
+      closeNapModal();
+      await refreshAllData({ preserveSelection: false });
+    } catch (err) {
+      showNapStatus(`Löschen fehlgeschlagen: ${err.message}`);
+    } finally {
+      dom.deleteNapBtn.disabled = false;
     }
   }
 
@@ -1411,6 +2242,10 @@
       const regionVal = (s.owlet_region ?? s.region ?? 'europe').toLowerCase();
       dom.settingRegion.value = regionVal === 'world' ? 'world' : 'europe';
       dom.settingPollInterval.value = s.poll_interval_sec ?? 15;
+      dom.settingBirthdate.value = s.baby_birthdate || '';
+      const sensVal = String(s.wake_sensitivity || 'balanced').toLowerCase();
+      dom.settingWakeSensitivity.value = ['sensitive', 'balanced', 'strict'].includes(sensVal) ? sensVal : 'balanced';
+      dom.settingWakeMinDur.value = s.wake_min_duration_min ?? 5;
       dom.settingNightStart.value = s.night_start_hour ?? 18;
       dom.settingNightEnd.value = s.night_end_hour ?? 9;
     } catch (err) {
@@ -1434,6 +2269,9 @@
       owlet_email: dom.settingEmail.value.trim(),
       owlet_region: dom.settingRegion.value,
       poll_interval_sec: Math.max(5, Math.min(300, Number(dom.settingPollInterval.value) || 15)),
+      baby_birthdate: dom.settingBirthdate.value || null,
+      wake_sensitivity: dom.settingWakeSensitivity.value || 'balanced',
+      wake_min_duration_min: Math.max(1, Math.min(20, Number(dom.settingWakeMinDur.value) || 5)),
       night_start_hour: Math.max(12, Math.min(23, Number(dom.settingNightStart.value) || 18)),
       night_end_hour: Math.max(4, Math.min(13, Number(dom.settingNightEnd.value) || 9))
     };
@@ -1450,7 +2288,7 @@
         body: JSON.stringify(payload)
       });
       updateNightModeButtonLabel(payload.night_start_hour, payload.night_end_hour);
-      await Promise.all([fetchLive(), fetchDays(), fetchWindow()]);
+      await refreshAllData({ preserveSelection: false });
 
       if (saved && saved.connection_test && saved.connection_test.ok === false) {
         const msg = saved.connection_test.message || saved.connection_test.error || 'Owlet-Verbindung fehlgeschlagen.';
@@ -1476,7 +2314,8 @@
       await apiFetch('/api/demo/reset', { method: 'POST' });
       appState.date = null;
       appState.selectedSegId = null;
-      await Promise.all([fetchLive(), fetchDays(), fetchWindow()]);
+      appState.selectedPrediction = null;
+      await refreshAllData({ preserveSelection: false });
       showSettingsStatus('Neue Demo-Daten wurden erzeugt.', false);
     } catch (err) {
       showSettingsStatus(`Fehler beim Zurücksetzen: ${err.message}`, true);
@@ -1499,7 +2338,7 @@
     dom.refreshBtn.addEventListener('click', async () => {
       dom.refreshBtn.classList.add('spinning');
       try {
-        await Promise.all([fetchLive(), fetchDays(), fetchWindow({ preserveSelection: true })]);
+        await refreshAllData({ preserveSelection: true });
       } finally {
         setTimeout(() => dom.refreshBtn.classList.remove('spinning'), 350);
       }
@@ -1513,9 +2352,57 @@
       if (ev.target === dom.settingsModal) closeSettingsModal();
     });
 
+    // Nap Modal & Live Timer events
+    dom.napTimerBtn.addEventListener('click', handleNapTimerClick);
+    dom.addNapBtn.addEventListener('click', () => openNapModal(null));
+    dom.closeNapBtn.addEventListener('click', closeNapModal);
+    dom.cancelNapBtn.addEventListener('click', closeNapModal);
+    dom.napModal.addEventListener('click', (ev) => {
+      if (ev.target === dom.napModal) closeNapModal();
+    });
+    dom.napForm.addEventListener('submit', handleSaveNap);
+    dom.deleteNapBtn.addEventListener('click', handleDeleteNap);
+
+    dom.napQuickChips.addEventListener('click', (ev) => {
+      const chip = ev.target.closest('.quick-chip');
+      if (!chip || !chip.dataset.chip) return;
+      if (dom.napNote.value.trim().toLowerCase() === chip.dataset.chip.toLowerCase()) {
+        dom.napNote.value = '';
+      } else {
+        dom.napNote.value = chip.dataset.chip;
+      }
+      syncQuickChipsUI();
+    });
+    dom.napNote.addEventListener('input', syncQuickChipsUI);
+
+    // Ignored wakes collapsible toggle
+    dom.ignoredWakesToggle.addEventListener('click', () => {
+      appState.ignoredWakesExpanded = !appState.ignoredWakesExpanded;
+      dom.ignoredWakesToggle.setAttribute('aria-expanded', appState.ignoredWakesExpanded ? 'true' : 'false');
+      dom.ignoredWakesList.classList.toggle('hidden', !appState.ignoredWakesExpanded);
+    });
+
+    // Circle center action buttons
+    dom.centerDismissWakeBtn.addEventListener('click', (ev) => {
+      ev.stopPropagation();
+      const sel = findSegmentById(appState.selectedSegId);
+      if (sel && sel.state === 'awake') {
+        dismissWakeEvent(sel);
+      }
+    });
+
+    dom.centerEditNapBtn.addEventListener('click', (ev) => {
+      ev.stopPropagation();
+      const sel = findSegmentById(appState.selectedSegId);
+      if (sel && (sel.is_manual || sel.source === 'manual' || sel.manual_nap_id != null || sel.nap_id != null)) {
+        openNapModal(sel);
+      }
+    });
+
     document.addEventListener('keydown', (ev) => {
       if (ev.key === 'Escape') {
         if (!dom.settingsModal.classList.contains('hidden')) closeSettingsModal();
+        if (!dom.napModal.classList.contains('hidden')) closeNapModal();
         if (!dom.dayPickerPopover.classList.contains('hidden')) dom.dayPickerPopover.classList.add('hidden');
       }
     });
@@ -1536,6 +2423,7 @@
       appState.mode = btn.dataset.mode;
       appState.date = null;
       appState.selectedSegId = null;
+      appState.selectedPrediction = null;
       appState.chartZoom = 'all';
       appState.scrubOffsetMin = null;
 
@@ -1548,6 +2436,7 @@
       dom.dayPickerPopover.classList.add('hidden');
       fetchDays();
       fetchWindow();
+      fetchPredictions();
     });
 
     // Date navigation
@@ -1604,17 +2493,25 @@
     bindEvents();
     registerServiceWorker();
 
-    await Promise.all([fetchLive(), fetchDays(), fetchWindow()]);
+    await refreshAllData({ preserveSelection: false });
 
     // Poll /api/live every 5 seconds
     appState.liveTimer = setInterval(fetchLive, 5000);
 
-    // Gently refresh window every 60 seconds when viewing the latest date
+    // Refresh live nap timer readout & countdowns every 30 seconds
+    appState.napTickTimer = setInterval(() => {
+      if (appState.predictions) {
+        renderDayPlan();
+      }
+    }, 30000);
+
+    // Gently refresh window & predictions every 60 seconds when viewing the latest date
     appState.windowTimer = setInterval(() => {
       const sorted = [...appState.days].sort((a, b) => b.date.localeCompare(a.date));
       const latestDate = sorted.length ? sorted[0].date : null;
       if (!appState.date || (latestDate && appState.date === latestDate)) {
         fetchWindow({ preserveSelection: true });
+        fetchPredictions();
       }
     }, 60000);
   }

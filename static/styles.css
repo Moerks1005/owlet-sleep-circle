@@ -29,6 +29,8 @@
   --state-awake-hi: #fbbf24;
   --state-offline: #2d3a4f;
   --state-offline-hi: #3b4b65;
+  --state-predict: #56b4c8;
+  --state-bedtime: #c4b5fd;
 
   /* Chart Accents */
   --chart-hr: #60a5fa;
@@ -100,6 +102,8 @@
   --state-awake-hi: #f59e0b;
   --state-offline: #d8dee9;
   --state-offline-hi: #c3ccd9;
+  --state-predict: #2c8f91;
+  --state-bedtime: #6d28d9;
 
   --chart-hr: #2b6cb0;
   --chart-hr-fill: rgba(43, 108, 176, 0.13);
@@ -1396,6 +1400,539 @@ button {
   justify-content: flex-end;
   gap: 8px;
   padding-top: 4px;
+}
+
+/* ==========================================================================
+   v0.2.0 — Tagesplan, Predictions, Wake Dismiss/Restore & Manual Nap Modal
+   ========================================================================== */
+
+/* Circle Center Actions & Prediction Tag */
+.center-actions {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 5px;
+  margin-top: 3px;
+}
+
+.center-action-btn {
+  pointer-events: auto;
+  border: 1px solid transparent;
+  font-size: 0.72rem;
+  font-weight: 600;
+  padding: 4px 11px;
+  border-radius: var(--radius-pill);
+  transition: background-color var(--transition-fast), border-color var(--transition-fast), transform var(--transition-fast);
+}
+
+.center-action-btn:active {
+  transform: scale(0.96);
+}
+
+.center-action-warn {
+  background: var(--warn-bg);
+  border-color: var(--warn-border);
+  color: var(--warn-text);
+}
+
+.center-action-warn:hover {
+  background: rgba(245, 158, 11, 0.24);
+}
+
+.center-action-teal {
+  background: var(--ok-bg);
+  border-color: rgba(79, 209, 197, 0.35);
+  color: var(--ok-text);
+}
+
+.center-action-teal:hover {
+  background: rgba(56, 163, 165, 0.26);
+}
+
+.tag-predict {
+  background: rgba(86, 180, 200, 0.16);
+  color: var(--state-predict);
+  border: 1px dashed rgba(86, 180, 200, 0.55);
+}
+
+.swatch-predict {
+  width: 14px;
+  height: 10px;
+  border-radius: 3px;
+  background: transparent;
+  border: 2px dashed var(--state-predict);
+}
+
+/* SVG Prediction Arcs & Bedtime Marker */
+.predict-arc {
+  cursor: pointer;
+  transition: opacity 160ms ease, stroke-width 160ms ease;
+}
+
+.predict-arc:hover {
+  opacity: 0.95;
+}
+
+.predict-label {
+  font-family: var(--font-mono);
+  font-size: 10px;
+  font-weight: 600;
+  fill: var(--state-predict);
+}
+
+.bedtime-marker-group {
+  cursor: pointer;
+}
+
+.bedtime-marker-label {
+  font-family: var(--font-mono);
+  font-size: 10px;
+  font-weight: 600;
+  fill: var(--state-bedtime);
+}
+
+/* Tagesplan & Prognose Card */
+.dayplan-card {
+  padding: 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.dayplan-header {
+  margin-bottom: 0;
+  align-items: flex-start;
+  flex-wrap: wrap;
+}
+
+.dayplan-title-group {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.dayplan-meta {
+  font-size: 0.74rem;
+  color: var(--text-muted);
+}
+
+.wake-morning-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 3px 9px;
+  border-radius: var(--radius-pill);
+  font-size: 0.74rem;
+  font-weight: 600;
+  background: var(--warn-bg);
+  border: 1px solid var(--warn-border);
+  color: var(--warn-text);
+  white-space: nowrap;
+}
+
+.dayplan-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.btn-nap-timer {
+  flex: 1 1 auto;
+  min-height: 38px;
+  padding: 7px 13px;
+  border-radius: var(--radius-pill);
+  border: 1px solid rgba(79, 209, 197, 0.38);
+  background: rgba(56, 163, 165, 0.14);
+  color: var(--ok-text);
+  font-size: 0.83rem;
+  font-weight: 600;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  transition: background-color var(--transition-fast), border-color var(--transition-fast), box-shadow var(--transition-fast), transform var(--transition-fast);
+}
+
+.btn-nap-timer:hover {
+  background: rgba(56, 163, 165, 0.24);
+}
+
+.btn-nap-timer:active {
+  transform: scale(0.98);
+}
+
+.nap-timer-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: currentColor;
+  flex-shrink: 0;
+}
+
+.btn-nap-timer.is-running {
+  background: linear-gradient(135deg, rgba(56, 163, 165, 0.34), rgba(49, 130, 206, 0.28));
+  border-color: var(--state-light-hi);
+  color: #e6fffa;
+  box-shadow: 0 0 18px rgba(79, 209, 197, 0.28);
+}
+
+[data-theme="light"] .btn-nap-timer.is-running {
+  background: linear-gradient(135deg, #2c8f91, #2b6cb0);
+  color: #ffffff;
+  box-shadow: 0 4px 14px rgba(44, 143, 145, 0.28);
+}
+
+.btn-nap-timer.is-running .nap-timer-dot {
+  animation: gentle-pulse 1.6s ease-in-out infinite;
+}
+
+.btn-add-nap {
+  min-height: 38px;
+  padding: 7px 13px;
+  border-radius: var(--radius-pill);
+  border: 1px solid var(--border-strong);
+  background: var(--bg-surface-elevated);
+  color: var(--text-primary);
+  font-size: 0.82rem;
+  font-weight: 600;
+  white-space: nowrap;
+  transition: background-color var(--transition-fast), border-color var(--transition-fast);
+}
+
+.btn-add-nap:hover {
+  background: var(--bg-surface-hover);
+}
+
+/* Dayplan Vertical Timeline */
+.dayplan-timeline {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+
+.dayplan-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 9px 11px;
+  border-radius: 13px;
+  background: var(--bg-surface-elevated);
+  border: 1px solid var(--border-subtle);
+  transition: background-color var(--transition-fast), border-color var(--transition-fast);
+}
+
+.dayplan-row.is-clickable {
+  cursor: pointer;
+}
+
+.dayplan-row.is-clickable:hover {
+  background: var(--bg-surface-hover);
+}
+
+.dayplan-row.is-active {
+  border-color: var(--state-light-hi);
+  background: rgba(56, 163, 165, 0.14);
+}
+
+.dayplan-row.is-predicted {
+  background: transparent;
+  border: 1px dashed rgba(86, 180, 200, 0.45);
+}
+
+.dayplan-row.is-bedtime {
+  background: rgba(196, 181, 253, 0.08);
+  border: 1px solid rgba(196, 181, 253, 0.25);
+}
+
+[data-theme="light"] .dayplan-row.is-bedtime {
+  background: rgba(109, 40, 217, 0.06);
+  border-color: rgba(109, 40, 217, 0.2);
+}
+
+.dayplan-row-left {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+}
+
+.dayplan-icon {
+  width: 26px;
+  height: 26px;
+  border-radius: 50%;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 0.78rem;
+  font-weight: 700;
+  flex-shrink: 0;
+}
+
+.dayplan-icon.icon-done {
+  background: rgba(56, 163, 165, 0.2);
+  color: var(--state-light-hi);
+}
+
+.dayplan-icon.icon-active {
+  background: var(--state-light-hi);
+  color: #0b111d;
+  animation: gentle-pulse 1.8s ease-in-out infinite;
+}
+
+.dayplan-icon.icon-predict {
+  background: transparent;
+  border: 1.5px dashed var(--state-predict);
+  color: var(--state-predict);
+}
+
+.dayplan-icon.icon-bedtime {
+  background: rgba(196, 181, 253, 0.16);
+  color: var(--state-bedtime);
+}
+
+.dayplan-info {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  min-width: 0;
+}
+
+.dayplan-title {
+  font-size: 0.85rem;
+  font-weight: 600;
+  color: var(--text-primary);
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.dayplan-time {
+  font-size: 0.78rem;
+  color: var(--text-secondary);
+}
+
+.dayplan-note-chip {
+  font-size: 0.7rem;
+  font-weight: 600;
+  padding: 1px 7px;
+  border-radius: var(--radius-pill);
+  background: var(--bg-surface);
+  border: 1px solid var(--border-subtle);
+  color: var(--text-secondary);
+}
+
+.dayplan-row-right {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.dayplan-countdown {
+  font-size: 0.73rem;
+  font-weight: 600;
+  padding: 3px 8px;
+  border-radius: var(--radius-pill);
+  background: rgba(86, 180, 200, 0.14);
+  color: var(--state-predict);
+  white-space: nowrap;
+}
+
+.dayplan-dur-pill {
+  font-size: 0.74rem;
+  font-weight: 600;
+  padding: 2px 8px;
+  border-radius: var(--radius-pill);
+  background: var(--ok-bg);
+  color: var(--ok-text);
+  white-space: nowrap;
+}
+
+.dayplan-edit-btn {
+  width: 28px;
+  height: 28px;
+  border-radius: 8px;
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-surface);
+  color: var(--text-muted);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  transition: background-color var(--transition-fast), color var(--transition-fast);
+}
+
+.dayplan-edit-btn:hover {
+  background: var(--bg-surface-hover);
+  color: var(--text-primary);
+}
+
+/* Wake Item with Discreet "War Schlaf" Action */
+.wake-item {
+  cursor: pointer;
+}
+
+.wake-item-footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-top: 2px;
+}
+
+.wake-dismiss-btn {
+  border: 1px solid var(--border-strong);
+  background: var(--bg-surface);
+  color: var(--text-secondary);
+  font-size: 0.72rem;
+  font-weight: 600;
+  padding: 4px 9px;
+  border-radius: var(--radius-pill);
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+  transition: background-color var(--transition-fast), color var(--transition-fast), border-color var(--transition-fast);
+}
+
+.wake-dismiss-btn:hover {
+  background: var(--ok-bg);
+  border-color: rgba(79, 209, 197, 0.4);
+  color: var(--ok-text);
+}
+
+/* Ignored Wakes Collapsible Footer */
+.ignored-wakes-section {
+  margin-top: 10px;
+  padding-top: 10px;
+  border-top: 1px solid var(--border-subtle);
+}
+
+.ignored-wakes-toggle {
+  width: 100%;
+  border: none;
+  background: transparent;
+  color: var(--text-muted);
+  font-size: 0.78rem;
+  font-weight: 600;
+  padding: 4px 2px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  transition: color var(--transition-fast);
+}
+
+.ignored-wakes-toggle:hover {
+  color: var(--text-primary);
+}
+
+.ignored-chevron {
+  transition: transform var(--transition-fast);
+  flex-shrink: 0;
+}
+
+.ignored-wakes-toggle[aria-expanded="true"] .ignored-chevron {
+  transform: rotate(180deg);
+}
+
+.ignored-wakes-list {
+  margin-top: 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.ignored-wake-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 7px 10px;
+  border-radius: 10px;
+  background: var(--bg-surface-elevated);
+  border: 1px dashed var(--border-strong);
+  font-size: 0.78rem;
+  color: var(--text-secondary);
+}
+
+.ignored-restore-btn {
+  border: 1px solid var(--border-strong);
+  background: var(--bg-surface);
+  color: var(--text-primary);
+  font-size: 0.72rem;
+  font-weight: 600;
+  padding: 3px 9px;
+  border-radius: var(--radius-pill);
+  transition: background-color var(--transition-fast);
+}
+
+.ignored-restore-btn:hover {
+  background: var(--bg-surface-hover);
+}
+
+/* Nap Modal & Quick Chips */
+.modal-dialog-sm {
+  max-width: 410px;
+}
+
+.form-hint {
+  font-size: 0.73rem;
+  color: var(--text-muted);
+  line-height: 1.35;
+}
+
+.quick-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 4px;
+}
+
+.quick-chip {
+  border: 1px solid var(--border-strong);
+  background: var(--bg-surface-elevated);
+  color: var(--text-secondary);
+  font-size: 0.76rem;
+  font-weight: 600;
+  padding: 5px 11px;
+  border-radius: var(--radius-pill);
+  transition: background-color var(--transition-fast), color var(--transition-fast), border-color var(--transition-fast);
+}
+
+.quick-chip:hover {
+  background: var(--bg-surface-hover);
+  color: var(--text-primary);
+}
+
+.quick-chip.active {
+  background: var(--ok-bg);
+  border-color: var(--state-light-hi);
+  color: var(--ok-text);
+}
+
+.modal-footer-split {
+  justify-content: space-between;
+  align-items: center;
+}
+
+.modal-footer-right {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-left: auto;
+}
+
+.btn-danger-ghost {
+  background: transparent;
+  color: var(--danger-text);
+  border-color: var(--danger-border);
+}
+
+.btn-danger-ghost:hover:not(:disabled) {
+  background: var(--danger-bg);
 }
 
 /* ==========================================================================

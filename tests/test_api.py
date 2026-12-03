@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import importlib
 import sys
+from datetime import date, datetime, timedelta
 from pathlib import Path
 from typing import Iterator
 
@@ -143,3 +144,173 @@ def test_index_serves_html_with_schlafkreis(client: TestClient) -> None:
     assert resp.status_code == 200
     assert "text/html" in resp.headers.get("content-type", "")
     assert "Schlafkreis" in resp.text
+
+
+# ── v0.2.0 Tests ─────────────────────────────────────────────────────────────
+
+
+def test_health_reports_version(client: TestClient) -> None:
+    resp = client.get("/api/health")
+    assert resp.status_code == 200
+    data = resp.json()
+    assert data.get("status") == "ok"
+    assert data.get("version") == "0.2.0"
+
+
+def test_manual_nap_crud_and_live_timer(client: TestClient) -> None:
+    start_iso = (datetime.now() - timedelta(minutes=25)).replace(microsecond=0).isoformat()
+    create_resp = client.post("/api/naps", json={"start": start_iso})
+    assert create_resp.status_code in (200, 201)
+    created = create_resp.json()
+    nap_id = created["id"]
+    assert nap_id is not None
+    assert created.get("end") is None
+
+    # Active nap appears in GET /api/naps
+    list_resp = client.get("/api/naps")
+    assert list_resp.status_code == 200
+    list_payload = list_resp.json()
+    naps = list_payload["naps"] if isinstance(list_payload, dict) and "naps" in list_payload else list_payload
+    assert any(n["id"] == nap_id for n in naps)
+
+    # Active nap is exposed in GET /api/predictions as active_nap
+    pred_resp = client.get("/api/predictions")
+    assert pred_resp.status_code == 200
+    pred = pred_resp.json()
+    assert pred.get("active_nap") is not None
+    assert pred["active_nap"]["id"] == nap_id
+
+    # Stop the live nap with end timestamp and note
+    end_iso = datetime.now().replace(microsecond=0).isoformat()
+    update_resp = client.put(
+        f"/api/naps/{nap_id}",
+        json={"end": end_iso, "note": "Kinderwagen"},
+    )
+    assert update_resp.status_code == 200
+    updated = update_resp.json()
+    assert updated["id"] == nap_id
+    assert updated["end"] is not None
+    assert updated["note"] == "Kinderwagen"
+
+    # Verify persistence and that active_nap is cleared
+    after_list_resp = client.get("/api/naps")
+    assert after_list_resp.status_code == 200
+    after_payload = after_list_resp.json()
+    after_naps = (
+        after_payload["naps"]
+        if isinstance(after_payload, dict) and "naps" in after_payload
+        else after_payload
+    )
+    matching = [n for n in after_naps if n["id"] == nap_id]
+    assert len(matching) == 1
+    assert matching[0]["end"] is not None
+    assert matching[0]["note"] == "Kinderwagen"
+
+    pred_after = client.get("/api/predictions").json()
+    assert pred_after.get("active_nap") is None
+
+    # Delete the manual nap and confirm removal
+    del_resp = client.delete(f"/api/naps/{nap_id}")
+    assert del_resp.status_code in (200, 204)
+
+    final_payload = client.get("/api/naps").json()
+    final_naps = (
+        final_payload["naps"]
+        if isinstance(final_payload, dict) and "naps" in final_payload
+        else final_payload
+    )
+    assert all(n["id"] != nap_id for n in final_naps)
+
+
+def test_wake_override_removes_and_restores_wake(client: TestClient) -> None:
+    before_resp = client.get("/api/window", params={"mode": "night"})
+    assert before_resp.status_code == 200
+    before = before_resp.json()
+    wake_events_before = before["wake_events"]
+    assert len(wake_events_before) > 0
+
+    initial_count = len(wake_events_before)
+    target_wake = wake_events_before[0]
+
+    # Ignore the chosen wake event
+    create_resp = client.post(
+        "/api/wake-overrides",
+        json={"start": target_wake["start"], "end": target_wake["end"]},
+    )
+    assert create_resp.status_code in (200, 201)
+    override = create_resp.json()
+    override_id = override["id"]
+    assert override_id is not None
+
+    # Verify wake count decreased by 1 and ignored_wakes contains the override
+    during_resp = client.get("/api/window", params={"mode": "night"})
+    assert during_resp.status_code == 200
+    during = during_resp.json()
+    assert len(during["wake_events"]) == initial_count - 1
+
+    ignored_wakes = during.get("ignored_wakes", [])
+    assert isinstance(ignored_wakes, list)
+    assert any(item["id"] == override_id for item in ignored_wakes)
+
+    # Restore the wake event by deleting the override
+    del_resp = client.delete(f"/api/wake-overrides/{override_id}")
+    assert del_resp.status_code in (200, 204)
+
+    after_resp = client.get("/api/window", params={"mode": "night"})
+    assert after_resp.status_code == 200
+    after = after_resp.json()
+    assert len(after["wake_events"]) == initial_count
+    assert all(item["id"] != override_id for item in after.get("ignored_wakes", []))
+
+
+def test_predictions_endpoint_hybrid_schedule(client: TestClient) -> None:
+    six_months_ago = (date.today() - timedelta(days=183)).isoformat()
+    settings_resp = client.post("/api/settings", json={"baby_birthdate": six_months_ago})
+    assert settings_resp.status_code == 200
+    assert settings_resp.json().get("baby_birthdate") == six_months_ago
+
+    pred_resp = client.get("/api/predictions")
+    assert pred_resp.status_code == 200
+    data = pred_resp.json()
+
+    assert data.get("morning_wake") is not None
+    assert isinstance(data.get("baby_age_months"), (int, float))
+    assert 5.0 <= float(data["baby_age_months"]) <= 7.0
+
+    predicted_naps = data.get("predicted_naps")
+    assert isinstance(predicted_naps, list)
+    assert len(predicted_naps) > 0
+    for nap in predicted_naps:
+        assert isinstance(nap["start_offset_min"], (int, float))
+        assert isinstance(nap["end_offset_min"], (int, float))
+        assert nap["end_offset_min"] > nap["start_offset_min"]
+
+    predicted_bedtime = data.get("predicted_bedtime")
+    assert isinstance(predicted_bedtime, dict)
+    assert isinstance(predicted_bedtime["start_offset_min"], (int, float))
+    assert 0 <= predicted_bedtime["start_offset_min"] <= 1440
+
+
+def test_smart_wake_filter_settings(client: TestClient) -> None:
+    for sensitivity, min_duration in (
+        ("strict", 5),
+        ("balanced", 3),
+        ("sensitive", 2),
+    ):
+        post_resp = client.post(
+            "/api/settings",
+            json={
+                "wake_min_duration_min": min_duration,
+                "wake_sensitivity": sensitivity,
+            },
+        )
+        assert post_resp.status_code == 200
+        posted = post_resp.json()
+        assert posted["wake_min_duration_min"] == min_duration
+        assert posted["wake_sensitivity"] == sensitivity
+
+        get_resp = client.get("/api/settings")
+        assert get_resp.status_code == 200
+        fetched = get_resp.json()
+        assert fetched["wake_min_duration_min"] == min_duration
+        assert fetched["wake_sensitivity"] == sensitivity

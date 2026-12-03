@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 from contextlib import asynccontextmanager
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from pathlib import Path
 from typing import Any, Literal
 
@@ -14,16 +14,24 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field, field_validator
 
 from app import __version__
-from app.config import DB_PATH, STATIC_DIR, VALID_REGIONS
+from app.config import DB_PATH, STATIC_DIR, VALID_REGIONS, VALID_WAKE_SENSITIVITIES
 from app.database import (
+    create_manual_nap,
+    create_wake_override,
+    delete_manual_nap,
+    delete_wake_override,
     get_latest_reading,
     get_settings,
     get_state_since,
     init_db,
+    list_manual_naps,
+    list_wake_overrides,
     save_settings,
     seed_demo_data,
+    update_manual_nap,
 )
 from app.owlet_collector import OwletCollector, test_owlet_connection
+from app.prediction import get_day_predictions
 from app.sleep_analysis import WindowMode, get_available_days, get_window_analysis
 
 
@@ -36,6 +44,9 @@ class SettingsUpdateRequest(BaseModel):
     night_start_hour: int | None = Field(default=None, ge=0, le=23)
     night_end_hour: int | None = Field(default=None, ge=0, le=23)
     wake_movement_threshold: int | None = Field(default=None, ge=1, le=100)
+    baby_birthdate: str | None = None
+    wake_min_duration_min: int | None = Field(default=None, ge=1, le=20)
+    wake_sensitivity: str | None = None
 
     @field_validator("owlet_region")
     @classmethod
@@ -46,6 +57,85 @@ class SettingsUpdateRequest(BaseModel):
         if cleaned not in VALID_REGIONS:
             raise ValueError(f"owlet_region must be one of {sorted(VALID_REGIONS)}")
         return cleaned
+
+    @field_validator("wake_sensitivity")
+    @classmethod
+    def validate_wake_sensitivity(cls, v: str | None) -> str | None:
+        if v is None:
+            return None
+        cleaned = v.strip().lower()
+        if cleaned not in VALID_WAKE_SENSITIVITIES:
+            raise ValueError(
+                f"wake_sensitivity must be one of {sorted(VALID_WAKE_SENSITIVITIES)}"
+            )
+        return cleaned
+
+    @field_validator("baby_birthdate")
+    @classmethod
+    def validate_baby_birthdate(cls, v: str | None) -> str | None:
+        if v is None:
+            return None
+        cleaned = v.strip()
+        if cleaned == "":
+            return ""
+        try:
+            date.fromisoformat(cleaned)
+        except ValueError as exc:
+            raise ValueError("baby_birthdate must be ISO YYYY-MM-DD or empty") from exc
+        return cleaned
+
+
+class ManualNapCreateRequest(BaseModel):
+    start: str
+    end: str | None = None
+    note: str = ""
+
+
+class ManualNapUpdateRequest(BaseModel):
+    start: str | None = None
+    end: str | None = None
+    note: str | None = None
+
+
+class WakeOverrideCreateRequest(BaseModel):
+    start: str
+    end: str
+    reason: str = "false_wake"
+
+
+def _format_nap(row: dict[str, Any]) -> dict[str, Any]:
+    """Format a manual_naps DB row for API responses."""
+    start_ep = int(row["start_epoch"])
+    end_ep = row.get("end_epoch")
+    is_active = end_ep is None
+    eff_end = int(end_ep) if end_ep is not None else int(datetime.now().timestamp())
+    return {
+        "id": int(row["id"]),
+        "start": str(row["start_iso"]),
+        "end": row.get("end_iso"),
+        "start_iso": str(row["start_iso"]),
+        "end_iso": row.get("end_iso"),
+        "is_active": is_active,
+        "duration_min": round(max(0.0, (eff_end - start_ep) / 60.0), 1),
+        "note": str(row.get("note") or ""),
+        "created_at": str(row.get("created_at") or ""),
+    }
+
+
+def _format_wake_override(row: dict[str, Any]) -> dict[str, Any]:
+    """Format a wake_overrides DB row for API responses."""
+    start_ep = int(row["start_epoch"])
+    end_ep = int(row["end_epoch"])
+    return {
+        "id": int(row["id"]),
+        "start": str(row["start_iso"]),
+        "end": str(row["end_iso"]),
+        "start_iso": str(row["start_iso"]),
+        "end_iso": str(row["end_iso"]),
+        "duration_min": round(max(0.0, (end_ep - start_ep) / 60.0), 1),
+        "reason": str(row.get("reason") or "false_wake"),
+        "created_at": str(row.get("created_at") or ""),
+    }
 
 
 def _public_settings(settings: dict[str, Any]) -> dict[str, Any]:
@@ -60,6 +150,9 @@ def _public_settings(settings: dict[str, Any]) -> dict[str, Any]:
         "night_start_hour": int(settings.get("night_start_hour", 18)),
         "night_end_hour": int(settings.get("night_end_hour", 9)),
         "wake_movement_threshold": int(settings.get("wake_movement_threshold", 15)),
+        "baby_birthdate": str(settings.get("baby_birthdate", "") or ""),
+        "wake_min_duration_min": int(settings.get("wake_min_duration_min", 5)),
+        "wake_sensitivity": str(settings.get("wake_sensitivity", "balanced")),
         "has_credentials": bool(email.strip() and password.strip()),
     }
 
@@ -218,6 +311,8 @@ def create_app(db_path: Path | str | None = None) -> FastAPI:
             night_start_hour=int(settings.get("night_start_hour", 18)),
             night_end_hour=int(settings.get("night_end_hour", 9)),
             wake_movement_threshold=int(settings.get("wake_movement_threshold", 15)),
+            wake_min_duration_min=int(settings.get("wake_min_duration_min", 5)),
+            wake_sensitivity=str(settings.get("wake_sensitivity", "balanced")),
         )
 
     @application.get("/api/days")
@@ -231,7 +326,123 @@ def create_app(db_path: Path | str | None = None) -> FastAPI:
             night_start_hour=int(settings.get("night_start_hour", 18)),
             night_end_hour=int(settings.get("night_end_hour", 9)),
             wake_movement_threshold=int(settings.get("wake_movement_threshold", 15)),
+            wake_min_duration_min=int(settings.get("wake_min_duration_min", 5)),
+            wake_sensitivity=str(settings.get("wake_sensitivity", "balanced")),
         )
+
+    @application.get("/api/predictions")
+    async def api_predictions(
+        date_param: str | None = Query(default=None, alias="date"),
+    ) -> dict[str, Any]:
+        if date_param is not None:
+            try:
+                date.fromisoformat(date_param)
+            except ValueError as exc:
+                raise HTTPException(
+                    status_code=400,
+                    detail="Ungültiges Datumsformat. Erwartet: YYYY-MM-DD.",
+                ) from exc
+        return await get_day_predictions(resolved_db, date_str=date_param)
+
+    @application.get("/api/naps")
+    async def api_list_naps(
+        date_param: str | None = Query(default=None, alias="date"),
+    ) -> list[dict[str, Any]]:
+        start_ep: int | None = None
+        end_ep: int | None = None
+        if date_param is not None:
+            try:
+                d = date.fromisoformat(date_param)
+            except ValueError as exc:
+                raise HTTPException(
+                    status_code=400,
+                    detail="Ungültiges Datumsformat. Erwartet: YYYY-MM-DD.",
+                ) from exc
+            day_start = datetime(d.year, d.month, d.day, 0, 0, 0)
+            day_end = day_start + timedelta(days=1)
+            start_ep = int(day_start.timestamp())
+            end_ep = int(day_end.timestamp())
+
+        rows = await list_manual_naps(resolved_db, start_epoch=start_ep, end_epoch=end_ep)
+        return [_format_nap(r) for r in rows]
+
+    @application.post("/api/naps")
+    async def api_create_nap(payload: ManualNapCreateRequest) -> dict[str, Any]:
+        try:
+            row = await create_manual_nap(
+                resolved_db,
+                start_iso=payload.start,
+                end_iso=payload.end,
+                note=payload.note,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return _format_nap(row)
+
+    @application.put("/api/naps/{nap_id}")
+    async def api_update_nap(nap_id: int, payload: ManualNapUpdateRequest) -> dict[str, Any]:
+        try:
+            row = await update_manual_nap(
+                resolved_db,
+                nap_id=nap_id,
+                start_iso=payload.start,
+                end_iso=payload.end,
+                note=payload.note,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        if row is None:
+            raise HTTPException(status_code=404, detail="Nickerchen nicht gefunden.")
+        return _format_nap(row)
+
+    @application.delete("/api/naps/{nap_id}")
+    async def api_delete_nap(nap_id: int) -> dict[str, Any]:
+        deleted = await delete_manual_nap(resolved_db, nap_id=nap_id)
+        if not deleted:
+            raise HTTPException(status_code=404, detail="Nickerchen nicht gefunden.")
+        return {"status": "ok", "deleted_id": nap_id}
+
+    @application.get("/api/wake-overrides")
+    async def api_list_wake_overrides(
+        date_param: str | None = Query(default=None, alias="date"),
+    ) -> list[dict[str, Any]]:
+        start_ep: int | None = None
+        end_ep: int | None = None
+        if date_param is not None:
+            try:
+                d = date.fromisoformat(date_param)
+            except ValueError as exc:
+                raise HTTPException(
+                    status_code=400,
+                    detail="Ungültiges Datumsformat. Erwartet: YYYY-MM-DD.",
+                ) from exc
+            day_start = datetime(d.year, d.month, d.day, 0, 0, 0)
+            day_end = day_start + timedelta(days=1)
+            start_ep = int(day_start.timestamp())
+            end_ep = int(day_end.timestamp())
+
+        rows = await list_wake_overrides(resolved_db, start_epoch=start_ep, end_epoch=end_ep)
+        return [_format_wake_override(r) for r in rows]
+
+    @application.post("/api/wake-overrides")
+    async def api_create_wake_override(payload: WakeOverrideCreateRequest) -> dict[str, Any]:
+        try:
+            row = await create_wake_override(
+                resolved_db,
+                start_iso=payload.start,
+                end_iso=payload.end,
+                reason=payload.reason,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return _format_wake_override(row)
+
+    @application.delete("/api/wake-overrides/{override_id}")
+    async def api_delete_wake_override(override_id: int) -> dict[str, Any]:
+        deleted = await delete_wake_override(resolved_db, override_id=override_id)
+        if not deleted:
+            raise HTTPException(status_code=404, detail="Eintrag nicht gefunden.")
+        return {"status": "ok", "deleted_id": override_id}
 
     @application.get("/api/settings")
     async def api_get_settings() -> dict[str, Any]:

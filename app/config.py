@@ -62,6 +62,9 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     "night_start_hour": _env_int("OWLET_NIGHT_START_HOUR", 18),
     "night_end_hour": _env_int("OWLET_NIGHT_END_HOUR", 9),
     "wake_movement_threshold": _env_int("OWLET_WAKE_MOVEMENT_THRESHOLD", 15),
+    "baby_birthdate": os.getenv("OWLET_BABY_BIRTHDATE", ""),
+    "wake_min_duration_min": _env_int("OWLET_WAKE_MIN_DURATION_MIN", 5),
+    "wake_sensitivity": os.getenv("OWLET_WAKE_SENSITIVITY", "balanced"),
 }
 
 SETTING_TYPES: dict[str, type] = {
@@ -73,9 +76,13 @@ SETTING_TYPES: dict[str, type] = {
     "night_start_hour": int,
     "night_end_hour": int,
     "wake_movement_threshold": int,
+    "baby_birthdate": str,
+    "wake_min_duration_min": int,
+    "wake_sensitivity": str,
 }
 
 VALID_REGIONS: set[str] = {"europe", "world"}
+VALID_WAKE_SENSITIVITIES: set[str] = {"sensitive", "balanced", "strict"}
 
 
 def serialize_setting(value: Any) -> str:

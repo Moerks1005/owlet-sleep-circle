@@ -43,6 +43,30 @@ CREATE TABLE IF NOT EXISTS settings (
     key TEXT PRIMARY KEY,
     value TEXT NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS manual_naps (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    start_iso TEXT NOT NULL,
+    end_iso TEXT,
+    start_epoch INTEGER NOT NULL,
+    end_epoch INTEGER,
+    note TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_manual_naps_start_epoch ON manual_naps(start_epoch);
+
+CREATE TABLE IF NOT EXISTS wake_overrides (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    start_iso TEXT NOT NULL,
+    end_iso TEXT NOT NULL,
+    start_epoch INTEGER NOT NULL,
+    end_epoch INTEGER NOT NULL,
+    reason TEXT NOT NULL DEFAULT 'false_wake',
+    created_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_wake_overrides_start_epoch ON wake_overrides(start_epoch);
 """
 
 
@@ -251,6 +275,217 @@ async def get_reading_epoch_bounds(db_path: Path | str = DB_PATH) -> tuple[int |
             if not row or row["min_e"] is None:
                 return None, None
             return int(row["min_e"]), int(row["max_e"])
+
+
+def _normalize_iso_and_epoch(iso_str: str) -> tuple[str, int]:
+    """Parse an ISO-8601 timestamp into (normalized_local_iso, unix_epoch_sec)."""
+    if not iso_str or not isinstance(iso_str, str):
+        raise ValueError("Zeitstempel darf nicht leer sein.")
+    cleaned = iso_str.strip()
+    if cleaned.endswith("Z"):
+        cleaned = cleaned[:-1] + "+00:00"
+    dt = datetime.fromisoformat(cleaned)
+    if dt.tzinfo is not None:
+        dt = dt.astimezone().replace(tzinfo=None)
+    epoch = int(dt.timestamp())
+    return dt.strftime("%Y-%m-%dT%H:%M:%S"), epoch
+
+
+async def list_manual_naps(
+    db_path: Path | str = DB_PATH,
+    start_epoch: int | None = None,
+    end_epoch: int | None = None,
+) -> list[dict[str, Any]]:
+    """List manual naps, optionally filtered to those overlapping [start_epoch, end_epoch]."""
+    clauses: list[str] = []
+    params: list[Any] = []
+    if start_epoch is not None:
+        clauses.append("(end_epoch IS NULL OR end_epoch >= ?)")
+        params.append(int(start_epoch))
+    if end_epoch is not None:
+        clauses.append("start_epoch <= ?")
+        params.append(int(end_epoch))
+
+    sql = "SELECT * FROM manual_naps"
+    if clauses:
+        sql += " WHERE " + " AND ".join(clauses)
+    sql += " ORDER BY start_epoch ASC, id ASC"
+
+    async with get_connection(db_path) as conn:
+        async with conn.execute(sql, params) as cursor:
+            rows = await cursor.fetchall()
+            return [dict(row) for row in rows]
+
+
+async def get_active_nap(db_path: Path | str = DB_PATH) -> dict[str, Any] | None:
+    """Return the latest active manual nap (where end_iso IS NULL), or None."""
+    async with get_connection(db_path) as conn:
+        async with conn.execute(
+            "SELECT * FROM manual_naps WHERE end_iso IS NULL ORDER BY start_epoch DESC, id DESC LIMIT 1"
+        ) as cursor:
+            row = await cursor.fetchone()
+            return dict(row) if row else None
+
+
+async def create_manual_nap(
+    db_path: Path | str,
+    start_iso: str,
+    end_iso: str | None = None,
+    note: str = "",
+) -> dict[str, Any]:
+    """Create a manual nap entry and return the stored row."""
+    start_norm, start_ep = _normalize_iso_and_epoch(start_iso)
+    end_norm: str | None = None
+    end_ep: int | None = None
+    if end_iso is not None and str(end_iso).strip() != "":
+        end_norm, end_ep = _normalize_iso_and_epoch(end_iso)
+        if end_ep < start_ep:
+            raise ValueError("Endzeit muss nach der Startzeit liegen.")
+
+    created_at = datetime.now().strftime("%Y-%m-%dT%H:%M:%S")
+    clean_note = (note or "").strip()
+
+    async with get_connection(db_path) as conn:
+        cursor = await conn.execute(
+            "INSERT INTO manual_naps (start_iso, end_iso, start_epoch, end_epoch, note, created_at) "
+            "VALUES (?, ?, ?, ?, ?, ?)",
+            (start_norm, end_norm, start_ep, end_ep, clean_note, created_at),
+        )
+        nap_id = int(cursor.lastrowid or 0)
+        await conn.commit()
+        async with conn.execute("SELECT * FROM manual_naps WHERE id = ?", (nap_id,)) as cur:
+            row = await cur.fetchone()
+            return dict(row) if row else {
+                "id": nap_id,
+                "start_iso": start_norm,
+                "end_iso": end_norm,
+                "start_epoch": start_ep,
+                "end_epoch": end_ep,
+                "note": clean_note,
+                "created_at": created_at,
+            }
+
+
+async def update_manual_nap(
+    db_path: Path | str,
+    nap_id: int,
+    start_iso: str | None = None,
+    end_iso: str | None = None,
+    note: str | None = None,
+) -> dict[str, Any] | None:
+    """Update an existing manual nap and return the updated row, or None if not found."""
+    async with get_connection(db_path) as conn:
+        async with conn.execute("SELECT * FROM manual_naps WHERE id = ?", (int(nap_id),)) as cur:
+            existing = await cur.fetchone()
+        if not existing:
+            return None
+
+        start_norm = str(existing["start_iso"])
+        start_ep = int(existing["start_epoch"])
+        end_norm: str | None = existing["end_iso"]
+        end_ep: int | None = existing["end_epoch"]
+        clean_note = str(existing["note"] or "")
+
+        if start_iso is not None:
+            start_norm, start_ep = _normalize_iso_and_epoch(start_iso)
+        if end_iso is not None:
+            if str(end_iso).strip() == "":
+                end_norm, end_ep = None, None
+            else:
+                end_norm, end_ep = _normalize_iso_and_epoch(end_iso)
+        if note is not None:
+            clean_note = note.strip()
+
+        if end_ep is not None and end_ep < start_ep:
+            raise ValueError("Endzeit muss nach der Startzeit liegen.")
+
+        await conn.execute(
+            "UPDATE manual_naps SET start_iso = ?, end_iso = ?, start_epoch = ?, end_epoch = ?, note = ? "
+            "WHERE id = ?",
+            (start_norm, end_norm, start_ep, end_ep, clean_note, int(nap_id)),
+        )
+        await conn.commit()
+        async with conn.execute("SELECT * FROM manual_naps WHERE id = ?", (int(nap_id),)) as cur:
+            row = await cur.fetchone()
+            return dict(row) if row else None
+
+
+async def delete_manual_nap(db_path: Path | str, nap_id: int) -> bool:
+    """Delete a manual nap by id. Returns True if a row was deleted."""
+    async with get_connection(db_path) as conn:
+        cursor = await conn.execute("DELETE FROM manual_naps WHERE id = ?", (int(nap_id),))
+        await conn.commit()
+        return (cursor.rowcount or 0) > 0
+
+
+async def list_wake_overrides(
+    db_path: Path | str = DB_PATH,
+    start_epoch: int | None = None,
+    end_epoch: int | None = None,
+) -> list[dict[str, Any]]:
+    """List wake overrides, optionally filtered to those overlapping [start_epoch, end_epoch]."""
+    clauses: list[str] = []
+    params: list[Any] = []
+    if start_epoch is not None:
+        clauses.append("end_epoch >= ?")
+        params.append(int(start_epoch))
+    if end_epoch is not None:
+        clauses.append("start_epoch <= ?")
+        params.append(int(end_epoch))
+
+    sql = "SELECT * FROM wake_overrides"
+    if clauses:
+        sql += " WHERE " + " AND ".join(clauses)
+    sql += " ORDER BY start_epoch ASC, id ASC"
+
+    async with get_connection(db_path) as conn:
+        async with conn.execute(sql, params) as cursor:
+            rows = await cursor.fetchall()
+            return [dict(row) for row in rows]
+
+
+async def create_wake_override(
+    db_path: Path | str,
+    start_iso: str,
+    end_iso: str,
+    reason: str = "false_wake",
+) -> dict[str, Any]:
+    """Create a wake override entry and return the stored row."""
+    start_norm, start_ep = _normalize_iso_and_epoch(start_iso)
+    end_norm, end_ep = _normalize_iso_and_epoch(end_iso)
+    if end_ep < start_ep:
+        raise ValueError("Endzeit muss nach der Startzeit liegen.")
+
+    created_at = datetime.now().strftime("%Y-%m-%dT%H:%M:%S")
+    clean_reason = (reason or "false_wake").strip() or "false_wake"
+
+    async with get_connection(db_path) as conn:
+        cursor = await conn.execute(
+            "INSERT INTO wake_overrides (start_iso, end_iso, start_epoch, end_epoch, reason, created_at) "
+            "VALUES (?, ?, ?, ?, ?, ?)",
+            (start_norm, end_norm, start_ep, end_ep, clean_reason, created_at),
+        )
+        ov_id = int(cursor.lastrowid or 0)
+        await conn.commit()
+        async with conn.execute("SELECT * FROM wake_overrides WHERE id = ?", (ov_id,)) as cur:
+            row = await cur.fetchone()
+            return dict(row) if row else {
+                "id": ov_id,
+                "start_iso": start_norm,
+                "end_iso": end_norm,
+                "start_epoch": start_ep,
+                "end_epoch": end_ep,
+                "reason": clean_reason,
+                "created_at": created_at,
+            }
+
+
+async def delete_wake_override(db_path: Path | str, override_id: int) -> bool:
+    """Delete a wake override by id. Returns True if a row was deleted."""
+    async with get_connection(db_path) as conn:
+        cursor = await conn.execute("DELETE FROM wake_overrides WHERE id = ?", (int(override_id),))
+        await conn.commit()
+        return (cursor.rowcount or 0) > 0
 
 
 def _build_day_schedule(night_date: date) -> list[tuple[datetime, datetime, str]]:

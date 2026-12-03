@@ -5,9 +5,15 @@ from __future__ import annotations
 from collections import Counter
 from datetime import date, datetime, timedelta
 from pathlib import Path
+import statistics
 from typing import Any, Literal
 
-from app.database import get_reading_epoch_bounds, get_readings_in_range
+from app.database import (
+    get_reading_epoch_bounds,
+    get_readings_in_range,
+    list_manual_naps,
+    list_wake_overrides,
+)
 
 WindowMode = Literal["night", "day24"]
 
@@ -98,6 +104,9 @@ def _compute_run_stats(
     end_epoch: int,
     readings: list[dict[str, Any]],
     window_start_epoch: int,
+    is_manual: bool = False,
+    manual_nap_id: int | None = None,
+    note: str = "",
 ) -> dict[str, Any]:
     """Compute segment timing and vital aggregates."""
     hrs = [int(r["heart_rate"]) for r in readings if r.get("heart_rate") is not None]
@@ -125,7 +134,189 @@ def _compute_run_stats(
         "min_spo2": min(spo2s) if spo2s else None,
         "avg_movement": round(sum(mvs) / len(mvs), 1) if mvs else None,
         "max_movement": max(mvs) if mvs else None,
+        "is_manual": is_manual,
+        "manual_nap_id": manual_nap_id,
+        "note": note,
     }
+
+
+def _sensitivity_thresholds(
+    wake_min_duration_min: int, wake_sensitivity: str
+) -> tuple[float, float]:
+    """Return (min_dur_min, hr_delta) for the selected wake sensitivity profile."""
+    sens = (wake_sensitivity or "balanced").strip().lower()
+    base_dur = max(1, int(wake_min_duration_min))
+    if sens == "sensitive":
+        return float(max(2, base_dur - 2)), 4.0
+    if sens == "strict":
+        return float(max(8, base_dur + 3)), 12.0
+    return float(base_dur), 8.0
+
+
+def _merge_adjacent_runs(runs: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Merge contiguous non-manual runs that share the same sleep state."""
+    merged: list[dict[str, Any]] = []
+    for run in runs:
+        if (
+            merged
+            and not merged[-1].get("is_manual")
+            and not run.get("is_manual")
+            and merged[-1]["state"] == run["state"]
+            and merged[-1]["end_epoch"] == run["start_epoch"]
+        ):
+            merged[-1]["end_epoch"] = run["end_epoch"]
+            merged[-1]["readings"].extend(run["readings"])
+        else:
+            merged.append(run)
+    return merged
+
+
+def _apply_smart_wake_filter(
+    runs: list[dict[str, Any]],
+    hr_baseline: float | None,
+    wake_movement_threshold: int,
+    wake_min_duration_min: int,
+    wake_sensitivity: str,
+) -> list[dict[str, Any]]:
+    """Reclassify brief or low-arousal false-wake segments as light sleep and merge."""
+    if not runs:
+        return []
+    min_dur, hr_delta = _sensitivity_thresholds(wake_min_duration_min, wake_sensitivity)
+    mv_limit = wake_movement_threshold * 1.3
+
+    filtered: list[dict[str, Any]] = []
+    for run in runs:
+        item = dict(run)
+        item["readings"] = list(run.get("readings", []))
+        if item["state"] == "awake":
+            dur_min = (item["end_epoch"] - item["start_epoch"]) / 60.0
+            hrs = [
+                int(r["heart_rate"])
+                for r in item["readings"]
+                if r.get("heart_rate") is not None
+            ]
+            mvs = [
+                int(r["movement"])
+                for r in item["readings"]
+                if r.get("movement") is not None
+            ]
+            avg_hr = (sum(hrs) / len(hrs)) if hrs else None
+            max_mv = max(mvs) if mvs else 0
+
+            is_short = dur_min < min_dur
+            is_low_arousal = (
+                dur_min < (min_dur * 2.0)
+                and hr_baseline is not None
+                and avg_hr is not None
+                and avg_hr < (hr_baseline + hr_delta)
+                and max_mv < mv_limit
+            )
+            if is_short or is_low_arousal:
+                item["state"] = "light"
+        filtered.append(item)
+
+    return _merge_adjacent_runs(filtered)
+
+
+def _apply_wake_overrides(
+    runs: list[dict[str, Any]],
+    wake_overrides: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """Reclassify any awake run overlapping a user wake override as light sleep."""
+    if not runs or not wake_overrides:
+        return runs
+
+    updated: list[dict[str, Any]] = []
+    for run in runs:
+        item = dict(run)
+        item["readings"] = list(run.get("readings", []))
+        if item["state"] == "awake":
+            r_start = int(item["start_epoch"])
+            r_end = int(item["end_epoch"])
+            for ov in wake_overrides:
+                ov_start = int(ov["start_epoch"])
+                ov_end = int(ov["end_epoch"])
+                overlaps = (r_start < ov_end and r_end > ov_start) or (
+                    ov_start == ov_end and r_start <= ov_start <= r_end
+                )
+                if overlaps:
+                    item["state"] = "light"
+                    break
+        updated.append(item)
+
+    return _merge_adjacent_runs(updated)
+
+
+def _overlay_manual_naps(
+    runs: list[dict[str, Any]],
+    manual_naps: list[dict[str, Any]],
+    window_start_epoch: int,
+    window_end_epoch: int,
+    now_epoch: int,
+) -> list[dict[str, Any]]:
+    """Overlay manual naps into the segment timeline, splitting overlapping runs."""
+    if not manual_naps:
+        return runs
+
+    current_runs = list(runs)
+    for nap in manual_naps:
+        nap_start = int(nap["start_epoch"])
+        raw_end = nap.get("end_epoch")
+        nap_end = int(raw_end) if raw_end is not None else min(now_epoch, window_end_epoch)
+
+        clipped_start = max(nap_start, window_start_epoch)
+        clipped_end = min(nap_end, window_end_epoch)
+        if clipped_end <= clipped_start:
+            continue
+
+        next_runs: list[dict[str, Any]] = []
+        collected_readings: list[dict[str, Any]] = []
+        for run in current_runs:
+            r_start = int(run["start_epoch"])
+            r_end = int(run["end_epoch"])
+            if r_end <= clipped_start or r_start >= clipped_end:
+                next_runs.append(run)
+                continue
+
+            # Split/trim overlapping run around [clipped_start, clipped_end]
+            run_readings = run.get("readings", [])
+            if r_start < clipped_start:
+                left_readings = [r for r in run_readings if int(r["epoch"]) < clipped_start]
+                left_run = dict(run)
+                left_run["end_epoch"] = clipped_start
+                left_run["readings"] = left_readings
+                next_runs.append(left_run)
+
+            mid_readings = [
+                r
+                for r in run_readings
+                if clipped_start <= int(r["epoch"]) < clipped_end
+                and r.get("heart_rate") is not None
+            ]
+            collected_readings.extend(mid_readings)
+
+            if r_end > clipped_end:
+                right_readings = [r for r in run_readings if int(r["epoch"]) >= clipped_end]
+                right_run = dict(run)
+                right_run["start_epoch"] = clipped_end
+                right_run["readings"] = right_readings
+                next_runs.append(right_run)
+
+        next_runs.append(
+            {
+                "state": "light",
+                "start_epoch": clipped_start,
+                "end_epoch": clipped_end,
+                "readings": collected_readings,
+                "is_manual": True,
+                "manual_nap_id": int(nap["id"]),
+                "note": str(nap.get("note") or ""),
+            }
+        )
+        next_runs.sort(key=lambda r: (int(r["start_epoch"]), int(r["end_epoch"])))
+        current_runs = next_runs
+
+    return current_runs
 
 
 def _build_segments(
@@ -134,11 +325,12 @@ def _build_segments(
     window_end_epoch: int,
     wake_movement_threshold: int,
     now_epoch: int,
+    wake_min_duration_min: int = 5,
+    wake_sensitivity: str = "balanced",
+    wake_overrides: list[dict[str, Any]] | None = None,
+    manual_naps: list[dict[str, Any]] | None = None,
 ) -> list[dict[str, Any]]:
     """Group readings into contiguous smoothed sleep segments, marking >5 min gaps offline."""
-    if not readings:
-        return []
-
     # Step 1: Build raw runs with gap detection (> 5 min -> offline)
     raw_runs: list[dict[str, Any]] = []
 
@@ -155,15 +347,21 @@ def _build_segments(
                     "start_epoch": start_ep,
                     "end_epoch": end_ep,
                     "readings": list(items),
+                    "is_manual": False,
+                    "manual_nap_id": None,
+                    "note": "",
                 }
             )
 
+    sleep_hrs: list[int] = []
     n = len(readings)
     for i, r in enumerate(readings):
         ep = max(window_start_epoch, int(r["epoch"]))
         if ep >= window_end_epoch:
             break
         state = _classify_reading(r, wake_movement_threshold)
+        if state in {"deep", "light"} and r.get("heart_rate") is not None:
+            sleep_hrs.append(int(r["heart_rate"]))
 
         if i + 1 < n:
             next_ep = min(window_end_epoch, int(readings[i + 1]["epoch"]))
@@ -182,9 +380,6 @@ def _build_segments(
             else:
                 point_end = min(ep + 60, window_end_epoch)
             append_or_extend(state, ep, max(ep + 1, point_end), [r])
-
-    if not raw_runs:
-        return []
 
     # Step 2: Smooth tiny <2 min sandwiched blips (e.g., 1-min noise between identical states)
     smoothed = list(raw_runs)
@@ -222,7 +417,34 @@ def _build_segments(
                 i += 1
         smoothed = new_runs
 
-    # Step 3: Materialize final segment dicts
+    # Step 3: Smart Wake Filter (HR baseline + duration + movement)
+    hr_baseline = float(statistics.median(sleep_hrs)) if sleep_hrs else None
+    smoothed = _apply_smart_wake_filter(
+        runs=smoothed,
+        hr_baseline=hr_baseline,
+        wake_movement_threshold=wake_movement_threshold,
+        wake_min_duration_min=wake_min_duration_min,
+        wake_sensitivity=wake_sensitivity,
+    )
+
+    # Step 4: User Wake Overrides
+    if wake_overrides:
+        smoothed = _apply_wake_overrides(smoothed, wake_overrides)
+
+    # Step 5: Manual Naps overlay
+    if manual_naps:
+        smoothed = _overlay_manual_naps(
+            runs=smoothed,
+            manual_naps=manual_naps,
+            window_start_epoch=window_start_epoch,
+            window_end_epoch=window_end_epoch,
+            now_epoch=now_epoch,
+        )
+
+    if not smoothed:
+        return []
+
+    # Step 6: Materialize final segment dicts
     segments: list[dict[str, Any]] = []
     for idx, run in enumerate(smoothed, start=1):
         segments.append(
@@ -233,6 +455,9 @@ def _build_segments(
                 end_epoch=run["end_epoch"],
                 readings=run["readings"],
                 window_start_epoch=window_start_epoch,
+                is_manual=bool(run.get("is_manual", False)),
+                manual_nap_id=run.get("manual_nap_id"),
+                note=str(run.get("note") or ""),
             )
         )
     return segments
@@ -333,6 +558,10 @@ def analyze_readings(
     night_start_hour: int = 18,
     night_end_hour: int = 9,
     wake_movement_threshold: int = 15,
+    wake_min_duration_min: int = 5,
+    wake_sensitivity: str = "balanced",
+    wake_overrides: list[dict[str, Any]] | None = None,
+    manual_naps: list[dict[str, Any]] | None = None,
     now: datetime | None = None,
 ) -> dict[str, Any]:
     """Run full sleep-circle analysis on a list of readings for the specified window."""
@@ -351,12 +580,28 @@ def analyze_readings(
     # Filter readings defensively to [start_epoch, end_epoch]
     scoped = [r for r in readings if start_epoch <= int(r["epoch"]) <= end_epoch]
 
+    scoped_overrides = [
+        ov
+        for ov in (wake_overrides or [])
+        if int(ov["end_epoch"]) >= start_epoch and int(ov["start_epoch"]) <= end_epoch
+    ]
+    scoped_naps = [
+        nap
+        for nap in (manual_naps or [])
+        if (nap.get("end_epoch") is None or int(nap["end_epoch"]) >= start_epoch)
+        and int(nap["start_epoch"]) <= end_epoch
+    ]
+
     segments = _build_segments(
         readings=scoped,
         window_start_epoch=start_epoch,
         window_end_epoch=end_epoch,
         wake_movement_threshold=wake_movement_threshold,
         now_epoch=now_epoch,
+        wake_min_duration_min=wake_min_duration_min,
+        wake_sensitivity=wake_sensitivity,
+        wake_overrides=scoped_overrides,
+        manual_naps=scoped_naps,
     )
 
     wake_events = [
@@ -374,6 +619,41 @@ def analyze_readings(
         for seg in segments
         if seg["state"] == "awake" and seg["duration_min"] >= 1.0
     ]
+
+    ignored_wakes = [
+        {
+            "id": int(ov["id"]),
+            "start": str(ov["start_iso"]),
+            "end": str(ov["end_iso"]),
+            "duration_min": round(
+                max(0.0, (int(ov["end_epoch"]) - int(ov["start_epoch"])) / 60.0), 1
+            ),
+            "reason": str(ov.get("reason") or "false_wake"),
+        }
+        for ov in scoped_overrides
+    ]
+
+    formatted_manual_naps: list[dict[str, Any]] = []
+    for nap in scoped_naps:
+        nap_start = int(nap["start_epoch"])
+        is_active = nap.get("end_epoch") is None
+        nap_end = int(nap["end_epoch"]) if not is_active else min(now_epoch, end_epoch)
+        clipped_start = max(nap_start, start_epoch)
+        clipped_end = min(nap_end, end_epoch)
+        if clipped_end <= clipped_start:
+            continue
+        formatted_manual_naps.append(
+            {
+                "id": int(nap["id"]),
+                "start": str(nap["start_iso"]),
+                "end": nap.get("end_iso"),
+                "is_active": is_active,
+                "duration_min": round(max(0.0, (nap_end - nap_start) / 60.0), 1),
+                "start_offset_min": round(max(0.0, (clipped_start - start_epoch) / 60.0), 2),
+                "end_offset_min": round(max(0.0, (clipped_end - start_epoch) / 60.0), 2),
+                "note": str(nap.get("note") or ""),
+            }
+        )
 
     bucket_sec = 60 if mode == "night" else 120
     timeseries = _build_timeseries(
@@ -397,6 +677,8 @@ def analyze_readings(
         "now_offset_min": win["now_offset_min"],
         "segments": segments,
         "wake_events": wake_events,
+        "ignored_wakes": ignored_wakes,
+        "manual_naps": formatted_manual_naps,
         "timeseries": timeseries,
         "summary": summary,
     }
@@ -409,9 +691,11 @@ async def get_window_analysis(
     night_start_hour: int = 18,
     night_end_hour: int = 9,
     wake_movement_threshold: int = 15,
+    wake_min_duration_min: int = 5,
+    wake_sensitivity: str = "balanced",
     now: datetime | None = None,
 ) -> dict[str, Any]:
-    """Fetch readings for the requested window from SQLite and analyze them."""
+    """Fetch readings, wake overrides, and manual naps for the requested window and analyze them."""
     current = now or datetime.now()
     win = resolve_window(
         mode=mode,
@@ -424,6 +708,8 @@ async def get_window_analysis(
     end_epoch = int(win["window_end_dt"].timestamp())
 
     readings = await get_readings_in_range(db_path, start_epoch, end_epoch)
+    wake_overrides = await list_wake_overrides(db_path, start_epoch, end_epoch)
+    manual_naps = await list_manual_naps(db_path, start_epoch, end_epoch)
     return analyze_readings(
         readings=readings,
         mode=mode,
@@ -431,6 +717,10 @@ async def get_window_analysis(
         night_start_hour=night_start_hour,
         night_end_hour=night_end_hour,
         wake_movement_threshold=wake_movement_threshold,
+        wake_min_duration_min=wake_min_duration_min,
+        wake_sensitivity=wake_sensitivity,
+        wake_overrides=wake_overrides,
+        manual_naps=manual_naps,
         now=current,
     )
 
@@ -441,6 +731,8 @@ async def get_available_days(
     night_start_hour: int = 18,
     night_end_hour: int = 9,
     wake_movement_threshold: int = 15,
+    wake_min_duration_min: int = 5,
+    wake_sensitivity: str = "balanced",
     now: datetime | None = None,
 ) -> list[dict[str, Any]]:
     """Return available dates (newest first) with sleep summary metrics."""
@@ -466,7 +758,9 @@ async def get_available_days(
         start_epoch = int(win["window_start_dt"].timestamp())
         end_epoch = int(win["window_end_dt"].timestamp())
         readings = await get_readings_in_range(db_path, start_epoch, end_epoch)
-        if readings:
+        manual_naps = await list_manual_naps(db_path, start_epoch, end_epoch)
+        if readings or manual_naps:
+            wake_overrides = await list_wake_overrides(db_path, start_epoch, end_epoch)
             analysis = analyze_readings(
                 readings=readings,
                 mode=mode,
@@ -474,6 +768,10 @@ async def get_available_days(
                 night_start_hour=night_start_hour,
                 night_end_hour=night_end_hour,
                 wake_movement_threshold=wake_movement_threshold,
+                wake_min_duration_min=wake_min_duration_min,
+                wake_sensitivity=wake_sensitivity,
+                wake_overrides=wake_overrides,
+                manual_naps=manual_naps,
                 now=current,
             )
             results.append(

@@ -13,6 +13,13 @@
 > **Wichtiger Sicherheitshinweis**
 > Die originale **Owlet-Basisstation** bleibt zu **100 % autark** und ist weiterhin das **einzige primäre Alarmsystem**. *Owlet Schlafkreis* liest lediglich Daten für die visuelle Schlafübersicht aus und ersetzt **keine** medizinische Überwachung und **keine** akustischen/optischen Alarme der Basisstation.
 
+## Neu in v0.2.0
+
+- **Schlaf- & Nickerchen-Prognose:** Kombiniert das Geburtsdatum deines Babys mit gelernten Wachfenstern zu einer dynamischen Tagesplan-Karte (*„Heute geplant“*) inklusive gestrichelter Prognose-Segmente direkt im 24h-Kreis.
+- **Manuelle Nickerchen & Live-Timer:** Schläfchen ohne Socke (z. B. im Kinderwagen) per Live-Timer (*„Nickerchen jetzt starten / stoppen“*) erfassen oder manuell anlegen, bearbeiten und löschen.
+- **Wachphasen-Korrektur mit 1 Tipp:** Falsch erkannte Wachphasen direkt aus der Nachtübersicht ausblenden und bei Bedarf wiederherstellen.
+- **Smarter Empfindlichkeits-Filter:** Verbesserte Wachphasen-Erkennung mit Puls-Baseline, anpassbarer Mindestdauer und drei Stufen (*streng*, *ausgewogen*, *sensibel*) in den Einstellungen.
+
 ---
 
 ## Schritt-für-Schritt-Anleitung für das Samsung Galaxy Tab S6 Lite (2022)

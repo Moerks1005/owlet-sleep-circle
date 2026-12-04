@@ -16,6 +16,7 @@ from pydantic import BaseModel, Field, field_validator
 from app import __version__
 from app.config import DB_PATH, STATIC_DIR, VALID_REGIONS, VALID_WAKE_SENSITIVITIES
 from app.database import (
+    clear_readings,
     create_manual_nap,
     create_wake_override,
     delete_manual_nap,
@@ -100,7 +101,9 @@ class ManualNapUpdateRequest(BaseModel):
 class WakeOverrideCreateRequest(BaseModel):
     start: str
     end: str
-    reason: str = "false_wake"
+    reason: str | None = None
+    target_state: Literal["light", "awake"] | None = None
+    override_state: Literal["light", "awake"] | None = None
 
 
 def _format_nap(row: dict[str, Any]) -> dict[str, Any]:
@@ -126,6 +129,7 @@ def _format_wake_override(row: dict[str, Any]) -> dict[str, Any]:
     """Format a wake_overrides DB row for API responses."""
     start_ep = int(row["start_epoch"])
     end_ep = int(row["end_epoch"])
+    target = str(row.get("target_state") or "light")
     return {
         "id": int(row["id"]),
         "start": str(row["start_iso"]),
@@ -133,7 +137,9 @@ def _format_wake_override(row: dict[str, Any]) -> dict[str, Any]:
         "start_iso": str(row["start_iso"]),
         "end_iso": str(row["end_iso"]),
         "duration_min": round(max(0.0, (end_ep - start_ep) / 60.0), 1),
-        "reason": str(row.get("reason") or "false_wake"),
+        "target_state": target,
+        "override_state": target,
+        "reason": str(row.get("reason") or ("missed_wake" if target == "awake" else "false_wake")),
         "created_at": str(row.get("created_at") or ""),
     }
 
@@ -147,6 +153,7 @@ def _public_settings(settings: dict[str, Any]) -> dict[str, Any]:
         "owlet_region": str(settings.get("owlet_region", "europe")),
         "poll_interval_sec": int(settings.get("poll_interval_sec", 5)),
         "demo_mode": bool(settings.get("demo_mode", True)),
+        "demo_cleared": bool(settings.get("demo_cleared", False)),
         "night_start_hour": int(settings.get("night_start_hour", 18)),
         "night_end_hour": int(settings.get("night_end_hour", 9)),
         "wake_movement_threshold": int(settings.get("wake_movement_threshold", 15)),
@@ -166,7 +173,7 @@ def create_app(db_path: Path | str | None = None) -> FastAPI:
     async def lifespan(application: FastAPI):
         await init_db(resolved_db)
         settings = await get_settings(resolved_db)
-        if settings.get("demo_mode", True):
+        if settings.get("demo_mode", True) and not settings.get("demo_cleared", False):
             await seed_demo_data(resolved_db, force=False)
         await collector.start()
         try:
@@ -426,12 +433,17 @@ def create_app(db_path: Path | str | None = None) -> FastAPI:
 
     @application.post("/api/wake-overrides")
     async def api_create_wake_override(payload: WakeOverrideCreateRequest) -> dict[str, Any]:
+        resolved_target = payload.target_state or payload.override_state or "light"
+        resolved_reason = payload.reason or (
+            "missed_wake" if resolved_target == "awake" else "false_wake"
+        )
         try:
             row = await create_wake_override(
                 resolved_db,
                 start_iso=payload.start,
                 end_iso=payload.end,
-                reason=payload.reason,
+                reason=resolved_reason,
+                target_state=resolved_target,
             )
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -483,11 +495,22 @@ def create_app(db_path: Path | str | None = None) -> FastAPI:
 
     @application.post("/api/demo/reset")
     async def api_demo_reset() -> dict[str, Any]:
+        await save_settings(resolved_db, {"demo_cleared": False})
         seeded = await seed_demo_data(resolved_db, force=True)
         await collector.restart()
         return {
             "status": "ok",
             "seeded_readings": seeded,
+        }
+
+    @application.post("/api/demo/clear")
+    async def api_demo_clear() -> dict[str, Any]:
+        await clear_readings(resolved_db)
+        await save_settings(resolved_db, {"demo_cleared": True})
+        await collector.restart()
+        return {
+            "status": "ok",
+            "cleared": True,
         }
 
     # Serve relative static assets (./styles.css, ./app.js, ./demo-engine.js, ./icon.svg) at root too

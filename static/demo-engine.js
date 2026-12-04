@@ -1,7 +1,7 @@
 (() => {
   'use strict';
 
-  const APP_VERSION = '0.2.1';
+  const APP_VERSION = '0.2.2';
   const STORAGE_KEY = 'owlet_schlafkreis_demo_v2';
 
   function pad2(n) {
@@ -50,6 +50,7 @@
       owlet_region: 'europe',
       poll_interval_sec: 5,
       demo_mode: true,
+      demo_cleared: false,
       night_start_hour: 18,
       night_end_hour: 9,
       wake_movement_threshold: 15,
@@ -63,9 +64,10 @@
   const demoState = {
     seedOffset: 0,
     nextId: 100,
+    demoCleared: false,
     settings: defaultSettings(),
     manual_naps: [],      // [{id, start, end, note, source: 'manual'}]
-    wake_overrides: [],   // [{id, start, end, override_state: 'light', note}]
+    wake_overrides: [],   // [{id, start, end, target_state: 'light'|'awake', override_state, note}]
     readings: []          // [{epochMs, iso, state, hr, spo2, movement, battery, charging}]
   };
 
@@ -78,8 +80,9 @@
       if (!parsed || typeof parsed !== 'object') return;
       if (typeof parsed.seedOffset === 'number') demoState.seedOffset = parsed.seedOffset;
       if (typeof parsed.nextId === 'number') demoState.nextId = parsed.nextId;
+      if (typeof parsed.demoCleared === 'boolean') demoState.demoCleared = parsed.demoCleared;
       if (parsed.settings && typeof parsed.settings === 'object') {
-        demoState.settings = { ...defaultSettings(), ...parsed.settings, demo_mode: true };
+        demoState.settings = { ...defaultSettings(), ...parsed.settings, demo_mode: true, demo_cleared: demoState.demoCleared };
       }
       if (Array.isArray(parsed.manual_naps)) {
         demoState.manual_naps = parsed.manual_naps;
@@ -95,9 +98,11 @@
   function persistState() {
     try {
       if (typeof localStorage === 'undefined') return;
+      demoState.settings.demo_cleared = demoState.demoCleared;
       localStorage.setItem(STORAGE_KEY, JSON.stringify({
         seedOffset: demoState.seedOffset,
         nextId: demoState.nextId,
+        demoCleared: demoState.demoCleared,
         settings: demoState.settings,
         manual_naps: demoState.manual_naps,
         wake_overrides: demoState.wake_overrides
@@ -474,36 +479,10 @@
       finalizeSegment(cur);
     }
 
-    // Apply smart wake filtering + manual wake overrides
+    // 1. Smart wake duration & sensitivity filter on raw awake segments
     const { minDur, minMove } = getSmartWakeParams();
-    const ignoredWakes = [];
-    const seenOverrideIds = new Set();
-
     for (const seg of rawSegments) {
       if (seg.state !== 'awake') continue;
-      const segStartMs = startMs + seg.start_offset_min * 60000;
-      const segEndMs = startMs + seg.end_offset_min * 60000;
-
-      // 1. User wake override
-      const ov = findMatchingOverride(segStartMs, segEndMs);
-      if (ov) {
-        seg.state = ov.override_state || 'light';
-        if (!seenOverrideIds.has(ov.id)) {
-          seenOverrideIds.add(ov.id);
-          ignoredWakes.push({
-            id: ov.id,
-            override_id: ov.id,
-            start: ov.start,
-            end: ov.end,
-            duration_min: Math.max(1, Math.round((parseIsoLocal(ov.end) - parseIsoLocal(ov.start)) / 60000)),
-            override_state: ov.override_state || 'light',
-            note: ov.note || ''
-          });
-        }
-        continue;
-      }
-
-      // 2. Smart wake duration & sensitivity filter
       const tooShort = seg.duration_min < minDur;
       const lowMovement = seg.max_movement != null && seg.max_movement < minMove;
       if (tooShort || lowMovement) {
@@ -511,8 +490,93 @@
       }
     }
 
-    // Merge adjacent segments of same state after reclassifying wakes
+    // Merge after smart wake filter before applying user overrides
     let segments = mergeAdjacentSegments(rawSegments);
+
+    // 2. Apply user phase overrides (wake->sleep and sleep->wake) with partial splitting
+    const scopedOverrides = demoState.wake_overrides
+      .map((ov) => ({
+        ov,
+        sDt: parseIsoLocal(ov.start),
+        eDt: parseIsoLocal(ov.end)
+      }))
+      .filter(({ sDt, eDt }) => sDt && eDt && eDt.getTime() > sDt.getTime() && eDt.getTime() >= startMs && sDt.getTime() <= endMs)
+      .sort((a, b) => (a.ov.id || 0) - (b.ov.id || 0));
+
+    const ignoredWakes = scopedOverrides.map(({ ov, sDt, eDt }) => {
+      const target = String(ov.target_state || ov.override_state || 'light').toLowerCase();
+      return {
+        id: ov.id,
+        override_id: ov.id,
+        start: ov.start,
+        end: ov.end,
+        duration_min: Math.max(1, Math.round((eDt.getTime() - sDt.getTime()) / 60000)),
+        target_state: target,
+        override_state: target,
+        reason: ov.reason || (target === 'awake' ? 'missed_wake' : 'false_wake'),
+        note: ov.note || ''
+      };
+    });
+
+    for (const { ov, sDt, eDt } of scopedOverrides) {
+      const target = String(ov.target_state || ov.override_state || 'light').toLowerCase();
+      if (target !== 'light' && target !== 'awake') continue;
+
+      const ovStartOff = Math.round(((Math.max(startMs, sDt.getTime()) - startMs) / 60000) * 10) / 10;
+      const ovEndOff = Math.round(((Math.min(endMs, eDt.getTime()) - startMs) / 60000) * 10) / 10;
+      if (ovEndOff <= ovStartOff) continue;
+
+      const nextList = [];
+      for (const seg of segments) {
+        if (seg.end_offset_min <= ovStartOff || seg.start_offset_min >= ovEndOff) {
+          nextList.push(seg);
+          continue;
+        }
+        const canConvert =
+          (target === 'light' && seg.state === 'awake') ||
+          (target === 'awake' && (seg.state === 'deep' || seg.state === 'light'));
+        if (!canConvert) {
+          nextList.push(seg);
+          continue;
+        }
+
+        const clipStart = Math.max(seg.start_offset_min, ovStartOff);
+        const clipEnd = Math.min(seg.end_offset_min, ovEndOff);
+        if (clipEnd <= clipStart) {
+          nextList.push(seg);
+          continue;
+        }
+
+        if (seg.start_offset_min < clipStart) {
+          nextList.push({
+            ...seg,
+            end: formatIsoLocal(new Date(startMs + clipStart * 60000)),
+            end_offset_min: clipStart,
+            duration_min: Math.max(1, Math.round(clipStart - seg.start_offset_min))
+          });
+        }
+
+        nextList.push({
+          ...seg,
+          state: target,
+          start: formatIsoLocal(new Date(startMs + clipStart * 60000)),
+          end: formatIsoLocal(new Date(startMs + clipEnd * 60000)),
+          start_offset_min: clipStart,
+          end_offset_min: clipEnd,
+          duration_min: Math.max(1, Math.round(clipEnd - clipStart))
+        });
+
+        if (seg.end_offset_min > clipEnd) {
+          nextList.push({
+            ...seg,
+            start: formatIsoLocal(new Date(startMs + clipEnd * 60000)),
+            start_offset_min: clipEnd,
+            duration_min: Math.max(1, Math.round(seg.end_offset_min - clipEnd))
+          });
+        }
+      }
+      segments = mergeAdjacentSegments(nextList);
+    }
 
     // Overlay manual naps (including active live nap)
     segments = overlayManualNaps(segments, startMs, endMs, nowMs);
@@ -947,9 +1011,11 @@
     };
   }
 
-  // Initialize from localStorage + generate deterministic demo readings
+  // Initialize from localStorage + generate deterministic demo readings unless cleared
   loadPersistedState();
-  generateDemoReadings();
+  if (!demoState.demoCleared) {
+    generateDemoReadings();
+  }
 
   const DemoEngine = {
     version: APP_VERSION,
@@ -974,7 +1040,7 @@
           status: 'ok',
           version: APP_VERSION,
           mode: 'demo',
-          connected: true,
+          connected: !demoState.demoCleared,
           last_poll: formatIsoLocal(new Date()),
           last_error: null
         };
@@ -1075,13 +1141,24 @@
 
       if (path === '/api/wake-overrides' && method === 'POST') {
         if (!body.start || !body.end) {
-          throw new Error('Start- und Endzeit für Wake-Override erforderlich.');
+          throw new Error('Start- und Endzeit für Korrektur erforderlich.');
+        }
+        const sDt = parseIsoLocal(body.start);
+        const eDt = parseIsoLocal(body.end);
+        if (!sDt || !eDt || eDt.getTime() <= sDt.getTime()) {
+          throw new Error('Endzeit muss nach der Startzeit liegen.');
+        }
+        const target = String(body.target_state || body.override_state || 'light').toLowerCase();
+        if (target !== 'light' && target !== 'awake') {
+          throw new Error("target_state muss 'light' oder 'awake' sein.");
         }
         const ov = {
           id: ++demoState.nextId,
           start: body.start,
           end: body.end,
-          override_state: body.override_state || 'light',
+          target_state: target,
+          override_state: target,
+          reason: body.reason || (target === 'awake' ? 'missed_wake' : 'false_wake'),
           note: String(body.note || '').trim()
         };
         demoState.wake_overrides.push(ov);
@@ -1094,7 +1171,7 @@
         const id = Number(ovMatch[1]);
         const idx = demoState.wake_overrides.findIndex((ov) => ov.id === id);
         if (idx === -1) {
-          throw new Error('Wake-Override nicht gefunden.');
+          throw new Error('Eintrag nicht gefunden.');
         }
         demoState.wake_overrides.splice(idx, 1);
         persistState();
@@ -1103,7 +1180,7 @@
 
       // ── Settings ──
       if (path === '/api/settings' && method === 'GET') {
-        return { ...demoState.settings };
+        return { ...demoState.settings, demo_cleared: demoState.demoCleared };
       }
 
       if (path === '/api/settings' && method === 'POST') {
@@ -1123,16 +1200,24 @@
           throw new Error('Im GitHub-Pages-Vorschaumodus ist kein Python-Backend aktiv. Für Live-Daten bitte auf dem Tablet in Termux starten.');
         }
         persistState();
-        return { ...demoState.settings };
+        return { ...demoState.settings, demo_cleared: demoState.demoCleared };
       }
 
       if (path === '/api/demo/reset' && method === 'POST') {
         demoState.seedOffset += 1;
+        demoState.demoCleared = false;
         demoState.manual_naps = [];
         demoState.wake_overrides = [];
         generateDemoReadings();
         persistState();
         return { status: 'ok', seeded: demoState.readings.length };
+      }
+
+      if (path === '/api/demo/clear' && method === 'POST') {
+        demoState.demoCleared = true;
+        demoState.readings = [];
+        persistState();
+        return { status: 'ok', cleared: true };
       }
 
       throw new Error(`Unbekannter Demo-Endpunkt: ${method} ${path}`);

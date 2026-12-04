@@ -14,6 +14,7 @@
   const WEEKDAYS_DE = ['So.', 'Mo.', 'Di.', 'Mi.', 'Do.', 'Fr.', 'Sa.'];
 
   const appState = {
+    activeTab: 'circle',    // 'circle' | 'dayplan' | 'phases' | 'charts'
     mode: 'night',          // 'night' | 'day24'
     date: null,             // YYYY-MM-DD or null for latest
     days: [],               // [{date, label, total_sleep_min, wake_count}]
@@ -25,6 +26,7 @@
     selectedPrediction: null, // {type: 'nap'|'bedtime', ...}
     ignoredWakesExpanded: false,
     editingNap: null,       // nap object when editing in Nap Modal
+    editingPhase: null,     // segment object when editing in Phase Edit Modal
     chartZoom: 'all',       // 'all' | 'selected' | 'recent3h'
     scrubOffsetMin: null,   // active scrubber X position in minutes
     chartBounds: { start: 0, end: 900 },
@@ -48,6 +50,9 @@
     iconSun: document.getElementById('icon-sun'),
     iconMoon: document.getElementById('icon-moon'),
     settingsBtn: document.getElementById('settings-btn'),
+
+    bottomNav: document.getElementById('bottom-nav'),
+    tabPanels: document.querySelectorAll('[data-tab-panel]'),
 
     alertBanner: document.getElementById('alert-banner'),
     alertBannerText: document.getElementById('alert-banner-text'),
@@ -82,6 +87,8 @@
     selectedDuration: document.getElementById('selected-duration'),
     selectedVitals: document.getElementById('selected-vitals'),
     centerDismissWakeBtn: document.getElementById('center-dismiss-wake-btn'),
+    centerMarkAwakeBtn: document.getElementById('center-mark-awake-btn'),
+    centerPartialEditBtn: document.getElementById('center-partial-edit-btn'),
     centerEditNapBtn: document.getElementById('center-edit-nap-btn'),
     clearSelectionBtn: document.getElementById('clear-selection-btn'),
     legendPredict: document.getElementById('legend-predict'),
@@ -141,6 +148,7 @@
     settingNightStart: document.getElementById('setting-night-start'),
     settingNightEnd: document.getElementById('setting-night-end'),
     resetDemoBtn: document.getElementById('reset-demo-btn'),
+    clearDemoBtn: document.getElementById('clear-demo-btn'),
     saveSettingsBtn: document.getElementById('save-settings-btn'),
     settingsStatus: document.getElementById('settings-status'),
 
@@ -156,7 +164,18 @@
     napModalStatus: document.getElementById('nap-modal-status'),
     deleteNapBtn: document.getElementById('delete-nap-btn'),
     cancelNapBtn: document.getElementById('cancel-nap-btn'),
-    saveNapBtn: document.getElementById('save-nap-btn')
+    saveNapBtn: document.getElementById('save-nap-btn'),
+
+    phaseEditModal: document.getElementById('phase-edit-modal'),
+    closePhaseEditBtn: document.getElementById('close-phase-edit-btn'),
+    cancelPhaseEditBtn: document.getElementById('cancel-phase-edit-btn'),
+    phaseEditForm: document.getElementById('phase-edit-form'),
+    phaseEditContext: document.getElementById('phase-edit-context'),
+    phaseTargetSwitch: document.getElementById('phase-target-switch'),
+    phaseEditStart: document.getElementById('phase-edit-start'),
+    phaseEditEnd: document.getElementById('phase-edit-end'),
+    phaseEditStatus: document.getElementById('phase-edit-status'),
+    savePhaseEditBtn: document.getElementById('save-phase-edit-btn')
   };
 
   // =========================================================================
@@ -1357,6 +1376,8 @@
       dom.centerDefault.classList.add('hidden');
       dom.centerSelected.classList.remove('hidden');
       dom.centerDismissWakeBtn.classList.add('hidden');
+      dom.centerMarkAwakeBtn.classList.add('hidden');
+      dom.centerPartialEditBtn.classList.add('hidden');
       dom.centerEditNapBtn.classList.add('hidden');
 
       dom.selectedStateBadge.className = 'center-state-tag tag-predict';
@@ -1379,6 +1400,10 @@
     if (selected) {
       const meta = getStateMeta(selected.state);
       const isManual = Boolean(selected.is_manual || selected.source === 'manual' || selected.manual_nap_id != null || selected.nap_id != null);
+      const isSleep = selected.state === 'deep' || selected.state === 'light';
+      const isAwake = selected.state === 'awake';
+      const canPhaseEdit = !isManual && (isSleep || isAwake);
+
       dom.centerDefault.classList.add('hidden');
       dom.centerSelected.classList.remove('hidden');
 
@@ -1397,7 +1422,9 @@
         dom.selectedVitals.textContent = vitalsParts.join(' · ') || 'Keine Vitalwerte';
       }
 
-      dom.centerDismissWakeBtn.classList.toggle('hidden', selected.state !== 'awake');
+      dom.centerDismissWakeBtn.classList.toggle('hidden', !isAwake);
+      dom.centerMarkAwakeBtn.classList.toggle('hidden', !(isSleep && !isManual));
+      dom.centerPartialEditBtn.classList.toggle('hidden', !canPhaseEdit);
       dom.centerEditNapBtn.classList.toggle('hidden', !isManual);
       return;
     }
@@ -1500,23 +1527,39 @@
     }
   }
 
+  async function createPhaseOverride(startIso, endIso, targetState = 'light') {
+    if (!startIso || !endIso) return;
+    const target = targetState === 'awake' ? 'awake' : 'light';
+    await apiFetch('/api/wake-overrides', {
+      method: 'POST',
+      body: JSON.stringify({
+        start: startIso,
+        end: endIso,
+        target_state: target,
+        override_state: target,
+        reason: target === 'awake' ? 'missed_wake' : 'false_wake',
+        note: target === 'awake' ? 'Als Wachphase markiert' : 'Als Schlaf markiert'
+      })
+    });
+    appState.selectedSegId = null;
+    await refreshAllData({ preserveSelection: false });
+  }
+
   async function dismissWakeEvent(wake) {
     if (!wake || !wake.start || !wake.end) return;
     try {
-      await apiFetch('/api/wake-overrides', {
-        method: 'POST',
-        body: JSON.stringify({
-          start: wake.start,
-          end: wake.end,
-          override_state: 'light',
-          reason: 'false_wake',
-          note: 'Als Schlaf markiert'
-        })
-      });
-      appState.selectedSegId = null;
-      await refreshAllData({ preserveSelection: false });
+      await createPhaseOverride(wake.start, wake.end, 'light');
     } catch (err) {
       console.error('Fehler beim Entfernen der Wachphase:', err);
+    }
+  }
+
+  async function markSleepAsAwake(seg) {
+    if (!seg || !seg.start || !seg.end) return;
+    try {
+      await createPhaseOverride(seg.start, seg.end, 'awake');
+    } catch (err) {
+      console.error('Fehler beim Markieren als Wachphase:', err);
     }
   }
 
@@ -1528,7 +1571,128 @@
       });
       await refreshAllData({ preserveSelection: false });
     } catch (err) {
-      console.error('Fehler beim Wiederherstellen der Wachphase:', err);
+      console.error('Fehler beim Wiederherstellen der Korrektur:', err);
+    }
+  }
+
+  // =========================================================================
+  // Phase Edit Modal (Partial or Full Sleep <-> Wake Conversion)
+  // =========================================================================
+
+  function setPhaseTargetUI(targetState) {
+    const target = targetState === 'light' ? 'light' : 'awake';
+    dom.phaseTargetSwitch.querySelectorAll('.segmented-btn').forEach((btn) => {
+      btn.classList.toggle('active', btn.dataset.target === target);
+    });
+  }
+
+  function showPhaseEditStatus(message, isError = false) {
+    dom.phaseEditStatus.textContent = message;
+    dom.phaseEditStatus.className = `settings-status ${isError ? 'is-error' : 'is-ok'}`;
+    dom.phaseEditStatus.classList.remove('hidden');
+  }
+
+  function hidePhaseEditStatus() {
+    dom.phaseEditStatus.classList.add('hidden');
+  }
+
+  function openPhaseEditModal(seg, defaultTarget = null) {
+    if (!seg || !seg.start || !seg.end) return;
+    appState.editingPhase = seg;
+    hidePhaseEditStatus();
+
+    const meta = getStateMeta(seg.state);
+    dom.phaseEditContext.textContent = `${meta.label} · ${formatTimeHHMM(seg.start)} – ${formatTimeHHMM(seg.end)} (${formatDurationMin(seg.duration_min)})`;
+
+    const suggestedTarget = defaultTarget || (seg.state === 'awake' ? 'light' : 'awake');
+    setPhaseTargetUI(suggestedTarget);
+
+    dom.phaseEditStart.value = formatTimeHHMM(seg.start);
+    dom.phaseEditEnd.value = formatTimeHHMM(seg.end);
+
+    dom.phaseEditModal.classList.remove('hidden');
+  }
+
+  function closePhaseEditModal() {
+    dom.phaseEditModal.classList.add('hidden');
+    appState.editingPhase = null;
+  }
+
+  function resolveTimeOnSegment(hhmm, segStartDt, segEndDt) {
+    const [h, m] = hhmm.split(':').map(Number);
+    const candidates = [
+      new Date(segStartDt.getFullYear(), segStartDt.getMonth(), segStartDt.getDate(), h, m, 0, 0),
+      new Date(segEndDt.getFullYear(), segEndDt.getMonth(), segEndDt.getDate(), h, m, 0, 0),
+      new Date(segStartDt.getFullYear(), segStartDt.getMonth(), segStartDt.getDate() + 1, h, m, 0, 0)
+    ];
+
+    const sMs = segStartDt.getTime();
+    const eMs = segEndDt.getTime();
+
+    // Prefer a candidate strictly within [segStart, segEnd]
+    for (const c of candidates) {
+      if (c.getTime() >= sMs && c.getTime() <= eMs) {
+        return c;
+      }
+    }
+    // Otherwise pick the candidate closest to the segment midpoint
+    const midMs = (sMs + eMs) / 2;
+    candidates.sort((a, b) => Math.abs(a.getTime() - midMs) - Math.abs(b.getTime() - midMs));
+    return candidates[0];
+  }
+
+  async function handleSavePhaseEdit(ev) {
+    ev.preventDefault();
+    hidePhaseEditStatus();
+
+    const seg = appState.editingPhase;
+    if (!seg || !seg.start || !seg.end) return;
+
+    const startVal = dom.phaseEditStart.value;
+    const endVal = dom.phaseEditEnd.value;
+    if (!startVal || !endVal) {
+      showPhaseEditStatus('Bitte Start- und Endzeit eingeben.', true);
+      return;
+    }
+
+    const segStartDt = new Date(seg.start);
+    const segEndDt = new Date(seg.end);
+    if (Number.isNaN(segStartDt.getTime()) || Number.isNaN(segEndDt.getTime())) {
+      showPhaseEditStatus('Ungültiger Phasen-Zeitraum.', true);
+      return;
+    }
+
+    const chosenStart = resolveTimeOnSegment(startVal, segStartDt, segEndDt);
+    let chosenEnd = resolveTimeOnSegment(endVal, segStartDt, segEndDt);
+
+    if (chosenEnd.getTime() <= chosenStart.getTime()) {
+      // Handle midnight crossing (e.g. 23:45 -> 00:15)
+      const nextDayEnd = new Date(chosenEnd.getTime() + 86400000);
+      if (nextDayEnd.getTime() <= segEndDt.getTime() + 60000) {
+        chosenEnd = nextDayEnd;
+      }
+    }
+
+    if (chosenEnd.getTime() <= chosenStart.getTime()) {
+      showPhaseEditStatus('Die Endzeit muss nach der Startzeit liegen.', true);
+      return;
+    }
+
+    const activeBtn = dom.phaseTargetSwitch.querySelector('.segmented-btn.active');
+    const targetState = activeBtn && activeBtn.dataset.target === 'light' ? 'light' : 'awake';
+
+    dom.savePhaseEditBtn.disabled = true;
+    try {
+      await createPhaseOverride(
+        formatIsoLocal(chosenStart),
+        formatIsoLocal(chosenEnd),
+        targetState
+      );
+      closePhaseEditModal();
+    } catch (err) {
+      showPhaseEditStatus(`Fehler beim Speichern: ${err.message}`, true);
+    } finally {
+      dom.savePhaseEditBtn.disabled = false;
     }
   }
 
@@ -1575,10 +1739,23 @@
         if (w.max_movement != null) parts.push(`Bewegung ${Math.round(w.max_movement)}`);
         meta.textContent = parts.join(' · ') || 'Wachphase erkannt';
 
+        const actions = document.createElement('div');
+        actions.className = 'wake-item-actions';
+
+        const partialBtn = document.createElement('button');
+        partialBtn.type = 'button';
+        partialBtn.className = 'wake-partial-btn';
+        partialBtn.title = 'Nur einen Teilbereich dieser Wachphase bearbeiten';
+        partialBtn.textContent = 'Teilbereich…';
+        partialBtn.addEventListener('click', (ev) => {
+          ev.stopPropagation();
+          openPhaseEditModal({ ...w, state: 'awake' }, 'light');
+        });
+
         const dismissBtn = document.createElement('button');
         dismissBtn.type = 'button';
         dismissBtn.className = 'wake-dismiss-btn';
-        dismissBtn.title = 'Falsche Wachphase entfernen (als Schlaf werten)';
+        dismissBtn.title = 'Ganze Wachphase entfernen (als Schlaf werten)';
         dismissBtn.textContent = '✓ War Schlaf';
         dismissBtn.addEventListener('click', (ev) => {
           ev.stopPropagation();
@@ -1586,8 +1763,11 @@
           dismissWakeEvent(w);
         });
 
+        actions.appendChild(partialBtn);
+        actions.appendChild(dismissBtn);
+
         footer.appendChild(meta);
-        footer.appendChild(dismissBtn);
+        footer.appendChild(actions);
 
         item.appendChild(top);
         item.appendChild(footer);
@@ -1624,7 +1804,7 @@
 
     dom.ignoredWakesSection.classList.remove('hidden');
     const count = ignoredList.length;
-    dom.ignoredWakesSummary.textContent = `${count} ignorierte ${count === 1 ? 'Wachphase' : 'Wachphasen'} · Wiederherstellen`;
+    dom.ignoredWakesSummary.textContent = `${count} manuelle ${count === 1 ? 'Korrektur' : 'Korrekturen'} · Rückgängig`;
     dom.ignoredWakesToggle.setAttribute('aria-expanded', appState.ignoredWakesExpanded ? 'true' : 'false');
     dom.ignoredWakesList.classList.toggle('hidden', !appState.ignoredWakesExpanded);
 
@@ -1633,22 +1813,35 @@
       const row = document.createElement('div');
       row.className = 'ignored-wake-row';
 
+      const target = String(iw.target_state || iw.override_state || 'light').toLowerCase();
+      const isMarkedAwake = target === 'awake';
+
+      const infoWrap = document.createElement('div');
+      infoWrap.className = 'override-row-info';
+
+      const badge = document.createElement('span');
+      badge.className = `override-dir-badge ${isMarkedAwake ? 'override-dir-awake' : 'override-dir-sleep'}`;
+      badge.textContent = isMarkedAwake ? 'Schlaf → Wach' : 'Wach → Schlaf';
+
       const info = document.createElement('span');
       info.className = 'mono';
       const durTxt = iw.duration_min != null ? ` (${formatDurationMin(iw.duration_min)})` : '';
       info.textContent = `${formatTimeHHMM(iw.start)} – ${formatTimeHHMM(iw.end)}${durTxt}`;
 
+      infoWrap.appendChild(badge);
+      infoWrap.appendChild(info);
+
       const restoreBtn = document.createElement('button');
       restoreBtn.type = 'button';
       restoreBtn.className = 'ignored-restore-btn';
-      restoreBtn.textContent = 'Wiederherstellen';
+      restoreBtn.textContent = 'Rückgängig';
       const ovId = iw.override_id ?? iw.id;
       restoreBtn.addEventListener('click', () => {
         restoreBtn.disabled = true;
         restoreWakeOverride(ovId);
       });
 
-      row.appendChild(info);
+      row.appendChild(infoWrap);
       row.appendChild(restoreBtn);
       dom.ignoredWakesList.appendChild(row);
     }
@@ -2298,6 +2491,32 @@
     }
   }
 
+  function switchTab(tabName) {
+    const valid = ['circle', 'dayplan', 'phases', 'charts'];
+    const target = valid.includes(tabName) ? tabName : 'circle';
+    appState.activeTab = target;
+
+    dom.tabPanels.forEach((panel) => {
+      const isActive = panel.dataset.tabPanel === target;
+      panel.classList.toggle('hidden', !isActive);
+      panel.classList.toggle('is-active', isActive);
+    });
+
+    if (dom.bottomNav) {
+      dom.bottomNav.querySelectorAll('.bottom-nav-item').forEach((btn) => {
+        const isActive = btn.dataset.tab === target;
+        btn.classList.toggle('active', isActive);
+        btn.setAttribute('aria-selected', isActive ? 'true' : 'false');
+      });
+    }
+
+    if (target === 'charts' && appState.windowData) {
+      renderDetailCharts(appState.windowData);
+    }
+
+    window.scrollTo({ top: 0, behavior: 'instant' });
+  }
+
   async function handleResetDemo() {
     hideSettingsStatus();
     dom.resetDemoBtn.disabled = true;
@@ -2317,11 +2536,44 @@
     }
   }
 
+  async function handleClearDemo() {
+    hideSettingsStatus();
+    const ok = window.confirm(
+      'Alle gespeicherten Schlaf-Messwerte (Demo-Daten) löschen? Einstellungen, manuelle Nickerchen und Korrekturen bleiben erhalten.'
+    );
+    if (!ok) return;
+
+    dom.clearDemoBtn.disabled = true;
+    dom.clearDemoBtn.textContent = 'Lösche Demo-Daten…';
+    try {
+      await apiFetch('/api/demo/clear', { method: 'POST' });
+      appState.date = null;
+      appState.selectedSegId = null;
+      appState.selectedPrediction = null;
+      await refreshAllData({ preserveSelection: false });
+      showSettingsStatus('Demo-Daten wurden gelöscht.', false);
+    } catch (err) {
+      showSettingsStatus(`Fehler beim Löschen: ${err.message}`, true);
+    } finally {
+      dom.clearDemoBtn.disabled = false;
+      dom.clearDemoBtn.textContent = 'Demo-Daten löschen';
+    }
+  }
+
   // =========================================================================
   // Event Wiring & App Bootstrap
   // =========================================================================
 
   function bindEvents() {
+    // Bottom navigation tabs
+    if (dom.bottomNav) {
+      dom.bottomNav.addEventListener('click', (ev) => {
+        const btn = ev.target.closest('.bottom-nav-item');
+        if (!btn || !btn.dataset.tab) return;
+        switchTab(btn.dataset.tab);
+      });
+    }
+
     dom.themeToggle.addEventListener('click', () => {
       const next = dom.html.dataset.theme === 'light' ? 'dark' : 'light';
       applyTheme(next);
@@ -2367,7 +2619,20 @@
     });
     dom.napNote.addEventListener('input', syncQuickChipsUI);
 
-    // Ignored wakes collapsible toggle
+    // Phase Edit Modal events (partial & sleep<->wake conversion)
+    dom.closePhaseEditBtn.addEventListener('click', closePhaseEditModal);
+    dom.cancelPhaseEditBtn.addEventListener('click', closePhaseEditModal);
+    dom.phaseEditModal.addEventListener('click', (ev) => {
+      if (ev.target === dom.phaseEditModal) closePhaseEditModal();
+    });
+    dom.phaseTargetSwitch.addEventListener('click', (ev) => {
+      const btn = ev.target.closest('.segmented-btn');
+      if (!btn || !btn.dataset.target) return;
+      setPhaseTargetUI(btn.dataset.target);
+    });
+    dom.phaseEditForm.addEventListener('submit', handleSavePhaseEdit);
+
+    // Ignored wakes / manual corrections collapsible toggle
     dom.ignoredWakesToggle.addEventListener('click', () => {
       appState.ignoredWakesExpanded = !appState.ignoredWakesExpanded;
       dom.ignoredWakesToggle.setAttribute('aria-expanded', appState.ignoredWakesExpanded ? 'true' : 'false');
@@ -2383,6 +2648,22 @@
       }
     });
 
+    dom.centerMarkAwakeBtn.addEventListener('click', (ev) => {
+      ev.stopPropagation();
+      const sel = findSegmentById(appState.selectedSegId);
+      if (sel && (sel.state === 'deep' || sel.state === 'light')) {
+        markSleepAsAwake(sel);
+      }
+    });
+
+    dom.centerPartialEditBtn.addEventListener('click', (ev) => {
+      ev.stopPropagation();
+      const sel = findSegmentById(appState.selectedSegId);
+      if (sel && (sel.state === 'awake' || sel.state === 'deep' || sel.state === 'light')) {
+        openPhaseEditModal(sel);
+      }
+    });
+
     dom.centerEditNapBtn.addEventListener('click', (ev) => {
       ev.stopPropagation();
       const sel = findSegmentById(appState.selectedSegId);
@@ -2395,6 +2676,7 @@
       if (ev.key === 'Escape') {
         if (!dom.settingsModal.classList.contains('hidden')) closeSettingsModal();
         if (!dom.napModal.classList.contains('hidden')) closeNapModal();
+        if (!dom.phaseEditModal.classList.contains('hidden')) closePhaseEditModal();
         if (!dom.dayPickerPopover.classList.contains('hidden')) dom.dayPickerPopover.classList.add('hidden');
       }
     });
@@ -2407,6 +2689,7 @@
 
     dom.settingsForm.addEventListener('submit', handleSaveSettings);
     dom.resetDemoBtn.addEventListener('click', handleResetDemo);
+    dom.clearDemoBtn.addEventListener('click', handleClearDemo);
 
     // Mode switch (Nacht / 24h-Tag)
     dom.modeSwitch.addEventListener('click', (ev) => {

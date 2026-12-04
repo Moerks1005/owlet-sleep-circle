@@ -65,6 +65,7 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     "baby_birthdate": os.getenv("OWLET_BABY_BIRTHDATE", ""),
     "wake_min_duration_min": _env_int("OWLET_WAKE_MIN_DURATION_MIN", 5),
     "wake_sensitivity": os.getenv("OWLET_WAKE_SENSITIVITY", "balanced"),
+    "demo_cleared": False,
 }
 
 SETTING_TYPES: dict[str, type] = {
@@ -79,6 +80,7 @@ SETTING_TYPES: dict[str, type] = {
     "baby_birthdate": str,
     "wake_min_duration_min": int,
     "wake_sensitivity": str,
+    "demo_cleared": bool,
 }
 
 VALID_REGIONS: set[str] = {"europe", "world"}

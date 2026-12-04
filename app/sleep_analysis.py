@@ -222,29 +222,77 @@ def _apply_wake_overrides(
     runs: list[dict[str, Any]],
     wake_overrides: list[dict[str, Any]],
 ) -> list[dict[str, Any]]:
-    """Reclassify any awake run overlapping a user wake override as light sleep."""
+    """Apply user phase overrides (wake->sleep and sleep->wake), splitting runs for partial edits."""
     if not runs or not wake_overrides:
         return runs
 
-    updated: list[dict[str, Any]] = []
-    for run in runs:
-        item = dict(run)
-        item["readings"] = list(run.get("readings", []))
-        if item["state"] == "awake":
-            r_start = int(item["start_epoch"])
-            r_end = int(item["end_epoch"])
-            for ov in wake_overrides:
-                ov_start = int(ov["start_epoch"])
-                ov_end = int(ov["end_epoch"])
-                overlaps = (r_start < ov_end and r_end > ov_start) or (
-                    ov_start == ov_end and r_start <= ov_start <= r_end
-                )
-                if overlaps:
-                    item["state"] = "light"
-                    break
-        updated.append(item)
+    # Apply overrides in creation order (by id) so newer refinements win predictably
+    ordered = sorted(wake_overrides, key=lambda o: (int(o.get("id", 0)), int(o["start_epoch"])))
+    current_runs = [
+        {**run, "readings": list(run.get("readings", []))}
+        for run in runs
+    ]
 
-    return _merge_adjacent_runs(updated)
+    for ov in ordered:
+        ov_start = int(ov["start_epoch"])
+        ov_end = int(ov["end_epoch"])
+        if ov_end <= ov_start:
+            continue
+        target = str(ov.get("target_state") or ov.get("override_state") or "light").strip().lower()
+        if target not in {"light", "awake"}:
+            target = "light"
+
+        next_runs: list[dict[str, Any]] = []
+        for run in current_runs:
+            r_start = int(run["start_epoch"])
+            r_end = int(run["end_epoch"])
+            state = run["state"]
+
+            # No overlap -> keep unchanged
+            if r_end <= ov_start or r_start >= ov_end:
+                next_runs.append(run)
+                continue
+
+            # Only convert matching source states (never overwrite offline gaps)
+            can_convert = (
+                (target == "light" and state == "awake")
+                or (target == "awake" and state in {"deep", "light"})
+            )
+            if not can_convert:
+                next_runs.append(run)
+                continue
+
+            clip_start = max(r_start, ov_start)
+            clip_end = min(r_end, ov_end)
+            if clip_end <= clip_start:
+                next_runs.append(run)
+                continue
+
+            run_readings = run.get("readings", [])
+            if r_start < clip_start:
+                left = dict(run)
+                left["end_epoch"] = clip_start
+                left["readings"] = [r for r in run_readings if int(r["epoch"]) < clip_start]
+                next_runs.append(left)
+
+            mid = dict(run)
+            mid["start_epoch"] = clip_start
+            mid["end_epoch"] = clip_end
+            mid["state"] = target
+            mid["readings"] = [
+                r for r in run_readings if clip_start <= int(r["epoch"]) < clip_end
+            ]
+            next_runs.append(mid)
+
+            if r_end > clip_end:
+                right = dict(run)
+                right["start_epoch"] = clip_end
+                right["readings"] = [r for r in run_readings if int(r["epoch"]) >= clip_end]
+                next_runs.append(right)
+
+        current_runs = _merge_adjacent_runs(next_runs)
+
+    return current_runs
 
 
 def _overlay_manual_naps(
@@ -628,6 +676,8 @@ def analyze_readings(
             "duration_min": round(
                 max(0.0, (int(ov["end_epoch"]) - int(ov["start_epoch"])) / 60.0), 1
             ),
+            "target_state": str(ov.get("target_state") or "light"),
+            "override_state": str(ov.get("target_state") or "light"),
             "reason": str(ov.get("reason") or "false_wake"),
         }
         for ov in scoped_overrides

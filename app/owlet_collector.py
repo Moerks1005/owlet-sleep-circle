@@ -347,6 +347,14 @@ class OwletCollector:
         self.device_name = "Owlet Dream Sock (Demo)"
         self.connected = True
         self.last_error = None
+        if settings.get("demo_cleared", False):
+            self.connected = False
+            self.last_error = None
+            while not self._stop_event.is_set():
+                if await self._sleep_or_stop(30):
+                    break
+            return
+
         await self._init_demo_state_from_db()
 
         while not self._stop_event.is_set():

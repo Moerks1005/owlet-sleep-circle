@@ -257,8 +257,7 @@ async def get_day_predictions(
 
     if raw_active is not None:
         active_start_dt = datetime.fromisoformat(str(raw_active["start_iso"]))
-        day_1830 = datetime(target_date.year, target_date.month, target_date.day, 18, 30, 0)
-        if active_start_dt.date() == target_date and active_start_dt < day_1830:
+        if active_start_dt.date() == target_date:
             active_nap_id = int(raw_active["id"])
             active_predicted_end_dt = max(
                 current + timedelta(minutes=5),

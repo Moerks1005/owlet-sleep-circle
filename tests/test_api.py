@@ -315,3 +315,119 @@ def test_smart_wake_filter_settings(client: TestClient) -> None:
         fetched = get_resp.json()
         assert fetched["wake_min_duration_min"] == min_duration
         assert fetched["wake_sensitivity"] == sensitivity
+
+
+def test_partial_wake_override_splits_wake_phase(client: TestClient) -> None:
+    before = client.get("/api/window", params={"mode": "night"}).json()
+    long_wakes = [w for w in before["wake_events"] if float(w["duration_min"]) >= 10.0]
+    assert len(long_wakes) > 0
+    w = long_wakes[0]
+
+    w_start = datetime.fromisoformat(w["start"])
+    w_end = datetime.fromisoformat(w["end"])
+    orig_dur = float(w["duration_min"])
+
+    partial_end = w_start + timedelta(minutes=5)
+    assert partial_end < w_end
+
+    resp = client.post(
+        "/api/wake-overrides",
+        json={
+            "start": w_start.strftime("%Y-%m-%dT%H:%M:%S"),
+            "end": partial_end.strftime("%Y-%m-%dT%H:%M:%S"),
+            "target_state": "light",
+        },
+    )
+    assert resp.status_code in (200, 201)
+    ov_id = resp.json()["id"]
+    assert resp.json()["target_state"] == "light"
+
+    during = client.get("/api/window", params={"mode": "night"}).json()
+    matching = [
+        ev
+        for ev in during["wake_events"]
+        if ev["end"] == w["end"] and ev["start"] == partial_end.strftime("%Y-%m-%dT%H:%M:%S")
+    ]
+    assert len(matching) == 1
+    assert abs(float(matching[0]["duration_min"]) - (orig_dur - 5.0)) <= 1.0
+
+    assert client.delete(f"/api/wake-overrides/{ov_id}").status_code == 200
+    after = client.get("/api/window", params={"mode": "night"}).json()
+    assert len(after["wake_events"]) == len(before["wake_events"])
+
+
+def test_sleep_to_awake_partial_override_and_restore(client: TestClient) -> None:
+    before = client.get("/api/window", params={"mode": "night"}).json()
+    initial_wake_count = len(before["wake_events"])
+
+    sleep_segs = [
+        s
+        for s in before["segments"]
+        if s["state"] in {"deep", "light"} and float(s["duration_min"]) >= 30.0
+    ]
+    assert len(sleep_segs) > 0
+    seg = sleep_segs[0]
+
+    s_start = datetime.fromisoformat(seg["start"])
+    wake_slice_start = s_start + timedelta(minutes=10)
+    wake_slice_end = s_start + timedelta(minutes=25)
+
+    resp = client.post(
+        "/api/wake-overrides",
+        json={
+            "start": wake_slice_start.strftime("%Y-%m-%dT%H:%M:%S"),
+            "end": wake_slice_end.strftime("%Y-%m-%dT%H:%M:%S"),
+            "target_state": "awake",
+        },
+    )
+    assert resp.status_code in (200, 201)
+    ov = resp.json()
+    assert ov["target_state"] == "awake"
+    ov_id = ov["id"]
+
+    during = client.get("/api/window", params={"mode": "night"}).json()
+    assert len(during["wake_events"]) == initial_wake_count + 1
+    created_wake = [
+        ev
+        for ev in during["wake_events"]
+        if ev["start"] == wake_slice_start.strftime("%Y-%m-%dT%H:%M:%S")
+        and ev["end"] == wake_slice_end.strftime("%Y-%m-%dT%H:%M:%S")
+    ]
+    assert len(created_wake) == 1
+    assert abs(float(created_wake[0]["duration_min"]) - 15.0) <= 0.5
+    assert any(
+        item["id"] == ov_id and item.get("target_state") == "awake"
+        for item in during.get("ignored_wakes", [])
+    )
+
+    assert client.delete(f"/api/wake-overrides/{ov_id}").status_code == 200
+    after = client.get("/api/window", params={"mode": "night"}).json()
+    assert len(after["wake_events"]) == initial_wake_count
+
+
+def test_demo_clear_removes_only_readings_and_preserves_user_data(client: TestClient) -> None:
+    client.post("/api/settings", json={"night_start_hour": 19})
+    nap_start = (datetime.now() - timedelta(hours=2)).replace(microsecond=0).isoformat()
+    nap_end = (datetime.now() - timedelta(hours=1)).replace(microsecond=0).isoformat()
+    nap_id = client.post("/api/naps", json={"start": nap_start, "end": nap_end, "note": "Trage"}).json()["id"]
+
+    clear_resp = client.post("/api/demo/clear")
+    assert clear_resp.status_code == 200
+    assert clear_resp.json().get("cleared") is True
+
+    live = client.get("/api/live").json()
+    assert live["heart_rate"] is None
+    assert live["state"] == "offline"
+
+    settings = client.get("/api/settings").json()
+    assert settings["night_start_hour"] == 19
+    assert settings["demo_cleared"] is True
+    naps = client.get("/api/naps").json()
+    assert any(n["id"] == nap_id for n in naps)
+
+    reset_resp = client.post("/api/demo/reset")
+    assert reset_resp.status_code == 200
+    assert reset_resp.json().get("seeded_readings", 0) > 0
+    assert client.get("/api/settings").json()["demo_cleared"] is False
+    client.delete(f"/api/naps/{nap_id}")
+

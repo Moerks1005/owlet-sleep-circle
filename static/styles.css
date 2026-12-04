@@ -2043,24 +2043,231 @@ button {
   background: var(--danger-bg);
 }
 
+.btn-danger-outline {
+  border: 1px solid var(--danger-border);
+  background: transparent;
+  color: var(--danger-text);
+  font-weight: 600;
+  padding: 10px 14px;
+  border-radius: 12px;
+  transition: background-color var(--transition-fast), border-color var(--transition-fast);
+}
+
+.btn-danger-outline:hover:not(:disabled) {
+  background: var(--danger-bg);
+}
+
+.btn-danger-outline:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+
+.demo-actions-stack {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+/* ==========================================================================
+   Tabbed Views & Circle-First Startpage (v0.2.2)
+   ========================================================================== */
+
+.app-shell {
+  padding-bottom: calc(82px + env(safe-area-inset-bottom));
+}
+
+.tab-views {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.tab-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.circle-card-hero {
+  width: 100%;
+  margin: 0 auto;
+}
+
+.circle-card-hero .circle-stage {
+  max-width: 440px;
+}
+
+.phases-grid {
+  display: grid;
+  grid-template-columns: 1fr;
+  gap: 14px;
+}
+
+/* Circle center action row for 1-click + partial edit */
+.center-action-row {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex-wrap: wrap;
+  gap: 5px;
+}
+
+.center-action-subtle {
+  background: var(--bg-surface-elevated);
+  color: var(--text-primary);
+  border: 1px solid var(--border-strong);
+}
+
+.center-action-subtle:hover {
+  background: var(--bg-surface-hover);
+}
+
+/* Wake item action buttons (1-click + partial edit) */
+.wake-item-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+}
+
+.wake-partial-btn {
+  border: 1px solid var(--border-strong);
+  background: var(--bg-surface);
+  color: var(--text-secondary);
+  font-size: 0.72rem;
+  font-weight: 600;
+  padding: 4px 9px;
+  border-radius: var(--radius-pill);
+  transition: background-color var(--transition-fast), color var(--transition-fast);
+}
+
+.wake-partial-btn:hover {
+  background: var(--bg-surface-hover);
+  color: var(--text-primary);
+}
+
+/* Manual corrections badges */
+.override-row-info {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.override-dir-badge {
+  font-size: 0.68rem;
+  font-weight: 700;
+  padding: 2px 7px;
+  border-radius: var(--radius-pill);
+  letter-spacing: 0.01em;
+}
+
+.override-dir-sleep {
+  background: var(--ok-bg);
+  color: var(--ok-text);
+}
+
+.override-dir-awake {
+  background: var(--warn-bg);
+  color: var(--warn-text);
+}
+
+/* Phase Edit Modal Context Pill */
+.phase-edit-context {
+  background: var(--bg-surface-elevated);
+  border: 1px solid var(--border-subtle);
+  border-radius: 12px;
+  padding: 9px 12px;
+  font-size: 0.82rem;
+  color: var(--text-secondary);
+  text-align: center;
+}
+
+/* ==========================================================================
+   Fixed Bottom Navigation Bar
+   ========================================================================== */
+
+.bottom-nav {
+  position: fixed;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  z-index: 80;
+  display: grid;
+  grid-template-columns: repeat(4, 1fr);
+  gap: 4px;
+  padding: 8px 10px calc(8px + env(safe-area-inset-bottom));
+  background: rgba(14, 21, 34, 0.92);
+  backdrop-filter: blur(14px);
+  -webkit-backdrop-filter: blur(14px);
+  border-top: 1px solid var(--border-subtle);
+  box-shadow: 0 -8px 28px rgba(2, 6, 14, 0.34);
+}
+
+[data-theme="light"] .bottom-nav {
+  background: rgba(255, 255, 255, 0.92);
+  box-shadow: 0 -6px 22px rgba(23, 32, 51, 0.08);
+}
+
+.bottom-nav-item {
+  border: none;
+  background: transparent;
+  color: var(--text-muted);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 3px;
+  padding: 6px 4px;
+  border-radius: 14px;
+  font-size: 0.72rem;
+  font-weight: 600;
+  letter-spacing: 0.01em;
+  transition: background-color var(--transition-fast), color var(--transition-fast), transform var(--transition-fast);
+}
+
+.bottom-nav-item svg {
+  flex-shrink: 0;
+  transition: transform var(--transition-fast);
+}
+
+.bottom-nav-item:hover {
+  color: var(--text-primary);
+  background: var(--bg-surface-elevated);
+}
+
+.bottom-nav-item.active {
+  color: var(--state-light-hi);
+  background: rgba(56, 163, 165, 0.14);
+}
+
+[data-theme="light"] .bottom-nav-item.active {
+  color: var(--state-deep);
+  background: rgba(43, 108, 176, 0.11);
+}
+
+.bottom-nav-item.active svg {
+  transform: translateY(-1px);
+}
+
 /* ==========================================================================
    Responsive Tablet & Desktop Layout (Galaxy Tab S6 Lite 10.4" & larger)
    ========================================================================== */
 
 @media (min-width: 880px) {
   .app-shell {
-    padding: 18px 22px 28px;
+    max-width: 860px;
+    padding: 18px 22px calc(92px + env(safe-area-inset-bottom));
     gap: 16px;
-  }
-
-  .main-grid {
-    grid-template-columns: minmax(390px, 1.06fr) minmax(320px, 0.94fr);
-    gap: 16px;
-    align-items: stretch;
   }
 
   .circle-card {
-    padding: 20px;
+    padding: 22px;
+  }
+
+  .circle-card-hero .circle-stage {
+    max-width: 470px;
   }
 
   .circle-controls {
@@ -2073,31 +2280,39 @@ button {
     width: auto;
   }
 
-  .circle-stage {
-    max-width: 430px;
-  }
-
-  .side-column {
-    height: 100%;
+  .phases-grid {
+    grid-template-columns: minmax(300px, 0.92fr) minmax(340px, 1.08fr);
+    gap: 16px;
+    align-items: start;
   }
 
   .wakes-card {
-    flex: 1;
     display: flex;
     flex-direction: column;
   }
 
   .wake-list {
-    max-height: 410px;
-    flex: 1;
+    max-height: 460px;
   }
 
   .chart-svg {
-    height: 104px;
+    height: 112px;
   }
 
   .chart-svg-sm {
-    height: 76px;
+    height: 82px;
+  }
+
+  .bottom-nav {
+    max-width: 560px;
+    left: 50%;
+    right: auto;
+    bottom: 14px;
+    transform: translateX(-50%);
+    width: calc(100% - 32px);
+    border: 1px solid var(--border-strong);
+    border-radius: 22px;
+    padding: 7px 10px;
   }
 }
 

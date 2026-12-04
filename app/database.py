@@ -62,6 +62,7 @@ CREATE TABLE IF NOT EXISTS wake_overrides (
     end_iso TEXT NOT NULL,
     start_epoch INTEGER NOT NULL,
     end_epoch INTEGER NOT NULL,
+    target_state TEXT NOT NULL DEFAULT 'light',
     reason TEXT NOT NULL DEFAULT 'false_wake',
     created_at TEXT NOT NULL
 );
@@ -90,6 +91,13 @@ async def init_db(db_path: Path | str = DB_PATH) -> None:
     """Initialize database schema and ensure default settings exist."""
     async with get_connection(db_path) as conn:
         await conn.executescript(SCHEMA_SQL)
+        # Idempotent migration for existing DBs created before v0.2.2
+        async with conn.execute("PRAGMA table_info(wake_overrides)") as cur:
+            cols = {row["name"] for row in await cur.fetchall()}
+        if "target_state" not in cols:
+            await conn.execute(
+                "ALTER TABLE wake_overrides ADD COLUMN target_state TEXT NOT NULL DEFAULT 'light'"
+            )
         for key, value in DEFAULT_SETTINGS.items():
             await conn.execute(
                 "INSERT OR IGNORE INTO settings (key, value) VALUES (?, ?)",
@@ -449,21 +457,27 @@ async def create_wake_override(
     start_iso: str,
     end_iso: str,
     reason: str = "false_wake",
+    target_state: str = "light",
 ) -> dict[str, Any]:
-    """Create a wake override entry and return the stored row."""
+    """Create a phase/wake override entry and return the stored row."""
     start_norm, start_ep = _normalize_iso_and_epoch(start_iso)
     end_norm, end_ep = _normalize_iso_and_epoch(end_iso)
-    if end_ep < start_ep:
+    if end_ep <= start_ep:
         raise ValueError("Endzeit muss nach der Startzeit liegen.")
 
+    clean_target = (target_state or "light").strip().lower()
+    if clean_target not in {"light", "awake"}:
+        raise ValueError("target_state muss 'light' oder 'awake' sein.")
+
+    default_reason = "missed_wake" if clean_target == "awake" else "false_wake"
+    clean_reason = (reason or default_reason).strip() or default_reason
     created_at = datetime.now().strftime("%Y-%m-%dT%H:%M:%S")
-    clean_reason = (reason or "false_wake").strip() or "false_wake"
 
     async with get_connection(db_path) as conn:
         cursor = await conn.execute(
-            "INSERT INTO wake_overrides (start_iso, end_iso, start_epoch, end_epoch, reason, created_at) "
-            "VALUES (?, ?, ?, ?, ?, ?)",
-            (start_norm, end_norm, start_ep, end_ep, clean_reason, created_at),
+            "INSERT INTO wake_overrides (start_iso, end_iso, start_epoch, end_epoch, target_state, reason, created_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?)",
+            (start_norm, end_norm, start_ep, end_ep, clean_target, clean_reason, created_at),
         )
         ov_id = int(cursor.lastrowid or 0)
         await conn.commit()
@@ -475,6 +489,7 @@ async def create_wake_override(
                 "end_iso": end_norm,
                 "start_epoch": start_ep,
                 "end_epoch": end_ep,
+                "target_state": clean_target,
                 "reason": clean_reason,
                 "created_at": created_at,
             }

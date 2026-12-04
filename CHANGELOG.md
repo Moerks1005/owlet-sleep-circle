@@ -3,6 +3,22 @@
 Alle wesentlichen Änderungen an **Owlet Schlafkreis** werden in dieser Datei dokumentiert.  
 Das Format orientiert sich an [Keep a Changelog](https://keepachangelog.com/de/1.1.0/) und nutzt [Semantic Versioning](https://semver.org/lang/de/).
 
+## [0.2.2] - 2026-12-04
+
+### Hinzugefügt
+- **Schlafkreis als Startseite & neues unteres Menü (Bottom Navigation):**
+  - Auf der Startseite stehen ausschließlich der interaktive Schlafkreis (inkl. Modus-Umschalter, Datumsauswahl, Schnell-Chips & Legende) sowie die aktuellen Live-Daten im Fokus.
+  - Alle weiteren Bereiche sind übersichtlich über die feste 4-Tab-Navigation am unteren Rand erreichbar: **Kreis**, **Tagesplan**, **Phasen** (Übersicht & Wachphasen) und **Kurven** (Detail-Kurven).
+- **Schlaf- zu Wachphasen-Umwandlung & Teilbereichs-Bearbeitung:**
+  - Erkannte Schlafphasen lassen sich direkt im Kreiszentrum per 1-Klick (**„War wach“**) oder über das neue **„Phase korrigieren“-Modal** (**„Teilbereich…“**) ganz oder teilweise in Wachphasen umwandeln.
+  - Auch Wachphasen können nun sowohl komplett (**„War Schlaf“**) als auch für frei wählbare Teilzeiträume (Von/Bis) korrigiert werden — der restliche Teil der Phase bleibt sauber erhalten.
+  - Alle manuellen Korrekturen (`Wach → Schlaf` und `Schlaf → Wach`) werden gesammelt unter **Manuelle Korrekturen** im Tab *Phasen* angezeigt und können einzeln rückgängig gemacht werden.
+- **Demo-Daten im Menü löschen:**
+  - Neuer Button **„Demo-Daten löschen“** im Einstellungs-Menü (Backend `/api/demo/clear` & GitHub-Pages-Modus): löscht nur die gespeicherten Schlaf-Messwerte und behält Einstellungen, manuelle Nickerchen und Korrekturen bei.
+
+### Behoben
+- Laufende Live-Nickerchen-Timer werden in `/api/predictions` nun auch am Abend nach 18:30 Uhr zuverlässig angezeigt und können jederzeit gestoppt werden.
+
 ## [0.2.1] - 2026-12-03
 
 ### Verbessert

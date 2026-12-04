@@ -147,6 +147,7 @@ def map_owlet_properties_to_reading(
         "sock_disconnected": sock_disconnected,
         "alerts_json": json.dumps(alerts),
         "raw_json": json.dumps(safe_raw),
+        "is_demo": 0,
     }
 
 

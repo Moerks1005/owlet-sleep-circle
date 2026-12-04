@@ -2539,7 +2539,7 @@
   async function handleClearDemo() {
     hideSettingsStatus();
     const ok = window.confirm(
-      'Alle gespeicherten Schlaf-Messwerte (Demo-Daten) löschen? Einstellungen, manuelle Nickerchen und Korrekturen bleiben erhalten.'
+      'Alle gespeicherten Demo-Daten löschen? Echte Owlet-Messwerte, Einstellungen, manuelle Nickerchen und Korrekturen bleiben erhalten.'
     );
     if (!ok) return;
 

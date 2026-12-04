@@ -431,3 +431,41 @@ def test_demo_clear_removes_only_readings_and_preserves_user_data(client: TestCl
     assert client.get("/api/settings").json()["demo_cleared"] is False
     client.delete(f"/api/naps/{nap_id}")
 
+
+def test_demo_clear_preserves_real_owlet_readings(client: TestClient) -> None:
+    import asyncio
+    from app.database import insert_reading
+
+    db_path = client.app.state.db_path
+    now = datetime.now().replace(microsecond=0)
+    real_reading = {
+        "timestamp": now.strftime("%Y-%m-%dT%H:%M:%S"),
+        "epoch": int(now.timestamp()),
+        "heart_rate": 119,
+        "oxygen": 99,
+        "movement": 2,
+        "sleep_state": "deep",
+        "battery": 88,
+        "charging": 0,
+        "signal_strength": 92,
+        "skin_temp": 36.6,
+        "base_station_on": 1,
+        "sock_disconnected": 0,
+        "alerts_json": "[]",
+        "raw_json": '{"heart_rate": 119, "oxygen_saturation": 99}',
+        "is_demo": 0,
+    }
+    asyncio.run(insert_reading(db_path, real_reading))
+
+    clear_resp = client.post("/api/demo/clear")
+    assert clear_resp.status_code == 200
+    assert clear_resp.json().get("cleared") is True
+    assert clear_resp.json().get("deleted_readings", 0) > 0
+
+    # Real Owlet reading must still be present as latest live reading
+    live = client.get("/api/live").json()
+    assert live["heart_rate"] == 119
+    assert live["oxygen"] == 99
+    assert live["state"] == "deep"
+
+

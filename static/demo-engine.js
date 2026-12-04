@@ -1,7 +1,7 @@
 (() => {
   'use strict';
 
-  const APP_VERSION = '0.2.2';
+  const APP_VERSION = '0.2.3';
   const STORAGE_KEY = 'owlet_schlafkreis_demo_v2';
 
   function pad2(n) {

@@ -1,4 +1,4 @@
-const CACHE_NAME = 'owlet-schlafkreis-v0.2.2';
+const CACHE_NAME = 'owlet-schlafkreis-v0.2.3';
 const STATIC_ASSETS = [
   './',
   './index.html',

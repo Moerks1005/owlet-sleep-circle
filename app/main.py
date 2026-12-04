@@ -16,7 +16,7 @@ from pydantic import BaseModel, Field, field_validator
 from app import __version__
 from app.config import DB_PATH, STATIC_DIR, VALID_REGIONS, VALID_WAKE_SENSITIVITIES
 from app.database import (
-    clear_readings,
+    clear_demo_readings,
     create_manual_nap,
     create_wake_override,
     delete_manual_nap,
@@ -505,12 +505,13 @@ def create_app(db_path: Path | str | None = None) -> FastAPI:
 
     @application.post("/api/demo/clear")
     async def api_demo_clear() -> dict[str, Any]:
-        await clear_readings(resolved_db)
+        deleted = await clear_demo_readings(resolved_db)
         await save_settings(resolved_db, {"demo_cleared": True})
         await collector.restart()
         return {
             "status": "ok",
             "cleared": True,
+            "deleted_readings": deleted,
         }
 
     # Serve relative static assets (./styles.css, ./app.js, ./demo-engine.js, ./icon.svg) at root too

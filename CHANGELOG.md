@@ -3,6 +3,13 @@
 Alle wesentlichen Änderungen an **Owlet Schlafkreis** werden in dieser Datei dokumentiert.  
 Das Format orientiert sich an [Keep a Changelog](https://keepachangelog.com/de/1.1.0/) und nutzt [Semantic Versioning](https://semver.org/lang/de/).
 
+## [0.2.3] - 2026-12-04
+
+### Behoben & Verbessert
+- **Echte Owlet-Daten beim Löschen von Demo-Daten geschützt:**
+  - Neue Spalte `is_demo` in der Tabelle `readings` (inkl. automatischer Migration bestehender Datenbanken: bisherige Demo-Messwerte ohne `raw_json` werden als Demo markiert, echte Owlet-Messwerte mit `raw_json` bleiben geschützt).
+  - **„Demo-Daten löschen“** (`/api/demo/clear`) sowie **„Neue Demo-Daten erzeugen“** (`/api/demo/reset`) löschen ab sofort ausschließlich Demo-Messwerte und lassen alle real aufgezeichneten Owlet-Daten unangetastet.
+
 ## [0.2.2] - 2026-12-04
 
 ### Hinzugefügt

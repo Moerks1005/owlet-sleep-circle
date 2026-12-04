@@ -34,7 +34,8 @@ CREATE TABLE IF NOT EXISTS readings (
     base_station_on INTEGER,
     sock_disconnected INTEGER,
     alerts_json TEXT,
-    raw_json TEXT
+    raw_json TEXT,
+    is_demo INTEGER NOT NULL DEFAULT 0
 );
 
 CREATE INDEX IF NOT EXISTS idx_readings_epoch ON readings(epoch);
@@ -93,10 +94,20 @@ async def init_db(db_path: Path | str = DB_PATH) -> None:
         await conn.executescript(SCHEMA_SQL)
         # Idempotent migration for existing DBs created before v0.2.2
         async with conn.execute("PRAGMA table_info(wake_overrides)") as cur:
-            cols = {row["name"] for row in await cur.fetchall()}
-        if "target_state" not in cols:
+            wo_cols = {row["name"] for row in await cur.fetchall()}
+        if "target_state" not in wo_cols:
             await conn.execute(
                 "ALTER TABLE wake_overrides ADD COLUMN target_state TEXT NOT NULL DEFAULT 'light'"
+            )
+        # Idempotent migration for existing DBs created before v0.2.3
+        async with conn.execute("PRAGMA table_info(readings)") as cur:
+            rd_cols = {row["name"] for row in await cur.fetchall()}
+        if "is_demo" not in rd_cols:
+            await conn.execute(
+                "ALTER TABLE readings ADD COLUMN is_demo INTEGER NOT NULL DEFAULT 0"
+            )
+            await conn.execute(
+                "UPDATE readings SET is_demo = 1 WHERE raw_json IS NULL"
             )
         for key, value in DEFAULT_SETTINGS.items():
             await conn.execute(
@@ -145,6 +156,12 @@ def _reading_to_tuple(r: dict[str, Any]) -> tuple[Any, ...]:
     if isinstance(raw, (list, dict)):
         raw = json.dumps(raw)
 
+    is_demo = r.get("is_demo")
+    if is_demo is None:
+        is_demo_int = 1 if raw is None else 0
+    else:
+        is_demo_int = 1 if bool(is_demo) else 0
+
     return (
         r["timestamp"],
         int(r["epoch"]),
@@ -160,6 +177,7 @@ def _reading_to_tuple(r: dict[str, Any]) -> tuple[Any, ...]:
         r.get("sock_disconnected"),
         alerts if alerts is not None else "[]",
         raw,
+        is_demo_int,
     )
 
 
@@ -167,8 +185,8 @@ INSERT_READING_SQL = """
 INSERT INTO readings (
     timestamp, epoch, heart_rate, oxygen, movement, sleep_state,
     battery, charging, signal_strength, skin_temp, base_station_on,
-    sock_disconnected, alerts_json, raw_json
-) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    sock_disconnected, alerts_json, raw_json, is_demo
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 """
 
 
@@ -204,6 +222,16 @@ async def clear_readings(db_path: Path | str = DB_PATH) -> None:
     async with get_connection(db_path) as conn:
         await conn.execute("DELETE FROM readings")
         await conn.commit()
+
+
+async def clear_demo_readings(db_path: Path | str = DB_PATH) -> int:
+    """Delete ONLY demo readings (is_demo = 1 or legacy raw_json IS NULL), preserving real Owlet data."""
+    async with get_connection(db_path) as conn:
+        cursor = await conn.execute(
+            "DELETE FROM readings WHERE is_demo = 1 OR raw_json IS NULL"
+        )
+        await conn.commit()
+        return int(cursor.rowcount or 0)
 
 
 async def get_latest_reading(db_path: Path | str = DB_PATH) -> dict[str, Any] | None:
@@ -636,6 +664,7 @@ def generate_vital_sample(
             "sock_disconnected": 1,
             "alerts_json": "[]",
             "raw_json": None,
+            "is_demo": 1,
             "_battery_f": new_batt,
         }
 
@@ -693,6 +722,7 @@ def generate_vital_sample(
         "sock_disconnected": 0,
         "alerts_json": "[]",
         "raw_json": None,
+        "is_demo": 1,
         "_battery_f": new_batt,
     }
 
@@ -705,13 +735,14 @@ async def seed_demo_data(
     """Seed 3 realistic nights + days of baby sleep data up to the current local time.
 
     Skips seeding if readings already exist unless `force=True`.
+    When `force=True`, only existing demo readings are cleared (real Owlet readings are preserved).
     Returns the number of inserted readings.
     """
     existing = await count_readings(db_path)
     if existing > 0 and not force:
         return 0
     if force and existing > 0:
-        await clear_readings(db_path)
+        await clear_demo_readings(db_path)
 
     current = (now or datetime.now()).replace(second=0, microsecond=0)
     # Build 4 consecutive 24h night+day cycles starting 3 days ago at 18:00

@@ -27,6 +27,8 @@
   --state-light-hi: #4fd1c5;
   --state-awake: #f59e0b;
   --state-awake-hi: #fbbf24;
+  --state-awake-nosock: #c88a5b;
+  --state-awake-nosock-hi: #dfa578;
   --state-offline: #2d3a4f;
   --state-offline-hi: #3b4b65;
   --state-predict: #56b4c8;
@@ -39,6 +41,7 @@
   --chart-spo2-fill: rgba(79, 209, 197, 0.14);
   --chart-move: #f59e0b;
   --chart-wake-band: rgba(245, 158, 11, 0.16);
+  --chart-wake-nosock-band: rgba(223, 165, 120, 0.13);
   --chart-grid: rgba(148, 163, 184, 0.1);
   --chart-cursor: rgba(237, 242, 247, 0.55);
 
@@ -100,6 +103,8 @@
   --state-light-hi: #38a3a5;
   --state-awake: #d97706;
   --state-awake-hi: #f59e0b;
+  --state-awake-nosock: #c27b4b;
+  --state-awake-nosock-hi: #d48e5e;
   --state-offline: #d8dee9;
   --state-offline-hi: #c3ccd9;
   --state-predict: #2c8f91;
@@ -111,6 +116,7 @@
   --chart-spo2-fill: rgba(44, 143, 145, 0.12);
   --chart-move: #d97706;
   --chart-wake-band: rgba(245, 158, 11, 0.18);
+  --chart-wake-nosock-band: rgba(194, 123, 75, 0.15);
   --chart-grid: rgba(15, 23, 42, 0.07);
   --chart-cursor: rgba(23, 32, 51, 0.45);
 
@@ -2332,3 +2338,419 @@ button {
     align-items: flex-start;
   }
 }
+
+/* ==========================================================================
+   v0.3.0 — No-Sock Awake Phases, Night/Day Wake Distinction & LLM Export
+   ========================================================================== */
+
+.swatch-awake-nosock,
+.seg-awake-nosock {
+  background: var(--state-awake-nosock-hi);
+}
+
+.tag-awake-nosock {
+  background: rgba(200, 138, 91, 0.18);
+  color: var(--state-awake-nosock-hi);
+  border: 1px solid rgba(200, 138, 91, 0.42);
+}
+
+[data-theme="light"] .tag-awake-nosock {
+  background: rgba(194, 123, 75, 0.14);
+  color: #9a5226;
+  border-color: rgba(194, 123, 75, 0.38);
+}
+
+.quick-chip.chip-wake-nosock {
+  border-color: rgba(200, 138, 91, 0.42);
+  color: var(--state-awake-nosock-hi);
+}
+
+[data-theme="light"] .quick-chip.chip-wake-nosock {
+  color: #9a5226;
+}
+
+.quick-chip.chip-wake-nosock .quick-chip-dot {
+  background: var(--state-awake-nosock-hi);
+}
+
+.quick-chip.chip-wake-nosock.is-active {
+  background: rgba(200, 138, 91, 0.22);
+  border-color: var(--state-awake-nosock-hi);
+}
+
+.wake-group-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 2px 4px;
+  margin-top: 6px;
+  font-size: 0.78rem;
+  font-weight: 700;
+  letter-spacing: 0.01em;
+  color: var(--text-secondary);
+  border-bottom: 1px solid var(--border-subtle);
+}
+
+.wake-group-header:first-child {
+  margin-top: 0;
+}
+
+.wake-group-count {
+  font-size: 0.72rem;
+  color: var(--text-muted);
+  font-weight: 600;
+}
+
+.wake-item.is-no-sock {
+  border-left: 3px solid var(--state-awake-nosock-hi);
+  background: rgba(200, 138, 91, 0.07);
+}
+
+[data-theme="light"] .wake-item.is-no-sock {
+  background: rgba(194, 123, 75, 0.07);
+}
+
+.wake-item.is-no-sock.active {
+  border-color: var(--state-awake-nosock-hi);
+  background: rgba(200, 138, 91, 0.15);
+}
+
+.wake-item-title-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.wake-source-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 7px;
+  border-radius: var(--radius-pill);
+  font-size: 0.68rem;
+  font-weight: 600;
+  letter-spacing: 0.01em;
+}
+
+.wake-source-badge.is-sock {
+  background: rgba(245, 158, 11, 0.15);
+  color: var(--state-awake-hi);
+}
+
+[data-theme="light"] .wake-source-badge.is-sock {
+  color: #b45309;
+}
+
+.wake-source-badge.is-no-sock {
+  background: rgba(200, 138, 91, 0.2);
+  color: var(--state-awake-nosock-hi);
+}
+
+[data-theme="light"] .wake-source-badge.is-no-sock {
+  color: #9a5226;
+}
+
+.wake-nosock-note {
+  font-family: var(--font-sans);
+  font-size: 0.76rem;
+  color: var(--state-awake-nosock-hi);
+  line-height: 1.35;
+}
+
+[data-theme="light"] .wake-nosock-note {
+  color: #9a5226;
+}
+
+/* Header AI Accent Button & Tagesplan CTA */
+.icon-btn-accent {
+  color: var(--state-predict);
+  border-color: rgba(86, 180, 200, 0.34);
+}
+
+.icon-btn-accent:hover {
+  background: rgba(86, 180, 200, 0.14);
+  color: var(--text-primary);
+}
+
+.btn-sm {
+  height: 34px;
+  padding: 0 12px;
+  font-size: 0.8rem;
+  border-radius: 10px;
+}
+
+.dayplan-llm-cta {
+  margin-top: 6px;
+  padding: 12px 14px;
+  border-radius: var(--radius-md);
+  background: var(--bg-surface-elevated);
+  border: 1px solid var(--border-subtle);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.dayplan-llm-text {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  flex: 1 1 200px;
+}
+
+.dayplan-llm-text strong {
+  font-size: 0.85rem;
+  color: var(--text-primary);
+}
+
+.dayplan-llm-text span {
+  font-size: 0.76rem;
+  color: var(--text-muted);
+  line-height: 1.35;
+}
+
+/* LLM Export Modal */
+.modal-dialog-lg {
+  max-width: 560px;
+}
+
+.llm-privacy-badge {
+  display: flex;
+  align-items: flex-start;
+  gap: 9px;
+  padding: 10px 12px;
+  border-radius: 12px;
+  background: var(--ok-bg);
+  border: 1px solid rgba(79, 209, 197, 0.28);
+  color: var(--ok-text);
+  font-size: 0.78rem;
+  line-height: 1.42;
+}
+
+.llm-privacy-badge svg {
+  flex-shrink: 0;
+  margin-top: 2px;
+}
+
+.llm-checkbox-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 0.82rem;
+  color: var(--text-secondary);
+  cursor: pointer;
+  user-select: none;
+}
+
+.llm-checkbox-row input[type="checkbox"] {
+  width: 16px;
+  height: 16px;
+  accent-color: var(--accent-primary);
+  cursor: pointer;
+}
+
+.llm-stats-bar {
+  font-size: 0.74rem;
+  color: var(--text-muted);
+  padding: 6px 10px;
+  border-radius: 9px;
+  background: var(--bg-input);
+  border: 1px solid var(--border-subtle);
+}
+
+.llm-preview-textarea {
+  width: 100%;
+  min-height: 150px;
+  max-height: 240px;
+  padding: 10px 12px;
+  border-radius: 10px;
+  border: 1px solid var(--border-strong);
+  background: var(--bg-input);
+  color: var(--text-secondary);
+  font-size: 0.73rem;
+  line-height: 1.45;
+  resize: vertical;
+}
+
+.llm-actions-grid {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.llm-open-row {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 8px;
+}
+
+.llm-download-row {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+@media (max-width: 460px) {
+  .llm-open-row {
+    grid-template-columns: 1fr;
+  }
+}
+
+/* ==========================================================================
+   v0.3.1 — One-Click Night Sleep Boundary Bar & Quick Menu
+   ========================================================================== */
+
+.center-action-night {
+  background: rgba(196, 181, 253, 0.14);
+  border-color: rgba(196, 181, 253, 0.36);
+  color: var(--state-bedtime);
+}
+
+.center-action-night:hover {
+  background: rgba(196, 181, 253, 0.24);
+}
+
+.night-boundary-wrap {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 8px;
+  padding: 2px 4px 0;
+}
+
+.night-boundary-bar {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  padding: 6px 13px;
+  border-radius: var(--radius-pill);
+  border: 1px solid rgba(196, 181, 253, 0.32);
+  background: rgba(196, 181, 253, 0.08);
+  color: var(--text-primary);
+  font-size: 0.78rem;
+  font-weight: 600;
+  transition: background-color var(--transition-fast), border-color var(--transition-fast);
+}
+
+.night-boundary-bar:hover {
+  background: rgba(196, 181, 253, 0.16);
+  border-color: var(--state-bedtime);
+}
+
+.night-boundary-summary {
+  color: var(--text-primary);
+}
+
+.night-boundary-edit-lbl {
+  color: var(--state-bedtime);
+  font-size: 0.74rem;
+}
+
+.night-boundary-menu {
+  width: 100%;
+  max-width: 440px;
+  padding: 11px 13px;
+  border-radius: var(--radius-md);
+  background: var(--bg-surface-elevated);
+  border: 1px solid var(--border-strong);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.nb-section {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.nb-section-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.nb-section-title {
+  font-size: 0.75rem;
+  font-weight: 700;
+  color: var(--text-secondary);
+}
+
+.nb-reset-btn {
+  padding: 2px 8px;
+  border-radius: var(--radius-pill);
+  border: 1px solid var(--border-strong);
+  background: transparent;
+  color: var(--text-muted);
+  font-size: 0.7rem;
+  font-weight: 600;
+}
+
+.nb-reset-btn:hover {
+  color: var(--text-primary);
+  background: var(--bg-surface-hover);
+}
+
+.nb-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.nb-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 4px 10px;
+  border-radius: var(--radius-pill);
+  border: 1px solid var(--border-strong);
+  background: var(--bg-surface);
+  color: var(--text-secondary);
+  font-size: 0.74rem;
+  font-weight: 600;
+  transition: background-color var(--transition-fast), border-color var(--transition-fast), color var(--transition-fast);
+}
+
+.nb-chip:hover {
+  border-color: var(--state-bedtime);
+  color: var(--text-primary);
+}
+
+.nb-chip.is-active {
+  background: rgba(196, 181, 253, 0.2);
+  border-color: var(--state-bedtime);
+  color: var(--state-bedtime);
+}
+
+.nb-chip-sub {
+  font-family: var(--font-sans);
+  font-size: 0.68rem;
+  opacity: 0.78;
+}
+
+.nb-empty {
+  font-size: 0.74rem;
+  color: var(--text-muted);
+}
+
+.wake-morning-btn {
+  padding: 3px 8px;
+  border-radius: var(--radius-pill);
+  border: 1px solid rgba(196, 181, 253, 0.35);
+  background: rgba(196, 181, 253, 0.1);
+  color: var(--state-bedtime);
+  font-size: 0.72rem;
+  font-weight: 600;
+  transition: background-color var(--transition-fast);
+}
+
+.wake-morning-btn:hover {
+  background: rgba(196, 181, 253, 0.22);
+}
+
+

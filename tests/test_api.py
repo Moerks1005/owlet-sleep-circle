@@ -469,3 +469,209 @@ def test_demo_clear_preserves_real_owlet_readings(client: TestClient) -> None:
     assert live["state"] == "deep"
 
 
+def test_sock_off_converted_to_awake_with_night_day_split() -> None:
+    from app.sleep_analysis import NO_SOCK_WAKE_NOTE, analyze_readings
+
+    target = date(2026, 6, 15)
+    # Build readings from 07:30 to 09:00 with sock disconnected (offline) -> crosses 08:00 boundary!
+    readings = []
+    start_dt = datetime(target.year, target.month, target.day, 7, 30, 0)
+    for minute in range(91):
+        dt = start_dt + timedelta(minutes=minute)
+        readings.append(
+            {
+                "timestamp": dt.strftime("%Y-%m-%dT%H:%M:%S"),
+                "epoch": int(dt.timestamp()),
+                "heart_rate": None,
+                "oxygen": None,
+                "movement": 0,
+                "sleep_state": "offline",
+                "sock_disconnected": 1,
+            }
+        )
+
+    res = analyze_readings(
+        readings=readings,
+        mode="day24",
+        date_str=target.isoformat(),
+        now=datetime(target.year, target.month, target.day, 12, 0, 0),
+    )
+
+    wakes = res["wake_events"]
+    assert len(wakes) == 2
+
+    night_wake, day_wake = wakes[0], wakes[1]
+    assert night_wake["wake_period"] == "night"
+    assert night_wake["start"] == "2026-06-15T07:30:00"
+    assert night_wake["end"] == "2026-06-15T08:00:00"
+    assert night_wake["sock_worn"] is False
+    assert night_wake["note"] == NO_SOCK_WAKE_NOTE
+
+    assert day_wake["wake_period"] == "day"
+    assert day_wake["start"] == "2026-06-15T08:00:00"
+    assert day_wake["end"] == "2026-06-15T09:01:00"
+    assert day_wake["sock_worn"] is False
+    assert day_wake["note"] == NO_SOCK_WAKE_NOTE
+
+    summary = res["summary"]
+    assert summary["night_wake_count"] == 1
+    assert summary["day_wake_count"] == 1
+    assert summary["awake_no_sock_min"] > 0
+    assert summary["awake_sock_min"] == 0.0
+    assert summary["offline_min"] == 0.0
+
+
+def test_llm_export_is_anonymized_and_strips_pii(client: TestClient) -> None:
+    secret_email = "eltern-geheim@example.org"
+    secret_pw = "SuperGeheim123!"
+    birthdate = (date.today() - timedelta(days=200)).isoformat()
+
+    # Save settings with email/password/birthdate (keep demo_mode=True so no live Owlet auth runs)
+    resp_set = client.post(
+        "/api/settings",
+        json={
+            "owlet_email": secret_email,
+            "owlet_password": secret_pw,
+            "baby_birthdate": birthdate,
+            "demo_mode": True,
+        },
+    )
+    assert resp_set.status_code == 200
+
+    # Add a manual daytime nap yesterday with a note to verify include_notes toggle
+    yesterday = date.today() - timedelta(days=1)
+    nap_start = datetime(yesterday.year, yesterday.month, yesterday.day, 11, 30, 0)
+    nap_end = nap_start + timedelta(minutes=40)
+    nap_resp = client.post(
+        "/api/naps",
+        json={
+            "start": nap_start.isoformat(),
+            "end": nap_end.isoformat(),
+            "note": "KinderwagenTestNotiz",
+        },
+    )
+    assert nap_resp.status_code in (200, 201)
+    nap_id = nap_resp.json()["id"]
+
+    exp_with_notes = client.get("/api/export/llm", params={"days": 7, "include_notes": "true"})
+    assert exp_with_notes.status_code == 200
+    data = exp_with_notes.json()
+
+    assert data["anonymized"] is True
+    prompt = data["prompt_markdown"]
+    assert isinstance(prompt, str) and len(prompt) > 200
+    assert data["stats"]["days_with_data"] > 0
+
+    # Strict PII check: email, password, and exact birthdate must NEVER appear
+    full_serialized = prompt + str(data["anonymized_data"])
+    assert secret_email not in full_serialized
+    assert secret_pw not in full_serialized
+    assert birthdate not in full_serialized
+    assert "KinderwagenTestNotiz" in full_serialized
+
+    # When include_notes=false, nap notes must be excluded
+    exp_no_notes = client.get("/api/export/llm", params={"days": 7, "include_notes": "false"})
+    assert exp_no_notes.status_code == 200
+    no_notes_serialized = exp_no_notes.json()["prompt_markdown"] + str(exp_no_notes.json()["anonymized_data"])
+    assert "KinderwagenTestNotiz" not in no_notes_serialized
+
+    client.delete(f"/api/naps/{nap_id}")
+
+
+def test_dynamic_night_sleep_boundaries_auto_rules() -> None:
+    from app.sleep_analysis import analyze_readings
+
+    night_d = date(2026, 6, 15)
+    next_d = night_d + timedelta(days=1)
+
+    def make_block(start_dt: datetime, end_dt: datetime, state: str) -> list[dict]:
+        rows = []
+        t = start_dt
+        while t < end_dt:
+            is_off = state == "offline"
+            rows.append(
+                {
+                    "timestamp": t.strftime("%Y-%m-%dT%H:%M:%S"),
+                    "epoch": int(t.timestamp()),
+                    "heart_rate": None if is_off else (148 if state == "awake" else 118),
+                    "oxygen": None if is_off else 98,
+                    "movement": 0 if is_off else (30 if state == "awake" else 2),
+                    "sleep_state": state,
+                    "sock_disconnected": 1 if is_off else 0,
+                }
+            )
+            t += timedelta(minutes=1)
+        return rows
+
+    readings: list[dict] = []
+    # 18:00-19:30: evening awake before bedtime -> MUST be 'day'
+    readings += make_block(datetime(2026, 6, 15, 18, 0), datetime(2026, 6, 15, 19, 30), "offline")
+    # 19:30-02:00: night sleep starts at 19:30!
+    readings += make_block(datetime(2026, 6, 15, 19, 30), datetime(2026, 6, 16, 2, 0), "deep")
+    # 02:00-02:20: middle-of-night wake -> 'night'
+    readings += make_block(datetime(2026, 6, 16, 2, 0), datetime(2026, 6, 16, 2, 20), "awake")
+    # 02:20-07:00: sleep
+    readings += make_block(datetime(2026, 6, 16, 2, 20), datetime(2026, 6, 16, 7, 0), "light")
+    # 07:00-07:30: early wake, BUT baby falls back asleep at 07:30 (< 08:00) -> MUST be 'night'!
+    readings += make_block(datetime(2026, 6, 16, 7, 0), datetime(2026, 6, 16, 7, 30), "awake")
+    # 07:30-08:25: back to sleep before 08:00 -> true morning wake is 08:25!
+    readings += make_block(datetime(2026, 6, 16, 7, 30), datetime(2026, 6, 16, 8, 25), "light")
+    # 08:25-09:00: awake after morning wake-up -> MUST be 'day'
+    readings += make_block(datetime(2026, 6, 16, 8, 25), datetime(2026, 6, 16, 9, 0), "offline")
+
+    res = analyze_readings(
+        readings=readings,
+        mode="night",
+        date_str=night_d.isoformat(),
+        now=datetime(next_d.year, next_d.month, next_d.day, 12, 0, 0),
+    )
+
+    nb = res["night_boundary"]
+    assert nb["start"] == "2026-06-15T19:30:00"
+    assert nb["end"] == "2026-06-16T08:25:00"
+    assert nb["start_is_manual"] is False
+    assert nb["end_is_manual"] is False
+
+    wakes_by_start = {w["start"]: w["wake_period"] for w in res["wake_events"]}
+    assert wakes_by_start["2026-06-15T18:00:00"] == "day"
+    assert wakes_by_start["2026-06-16T02:00:00"] == "night"
+    assert wakes_by_start["2026-06-16T07:00:00"] == "night"
+    assert wakes_by_start["2026-06-16T08:25:00"] == "day"
+
+
+def test_night_boundary_api_custom_override_and_reset(client: TestClient) -> None:
+    before = client.get("/api/window", params={"mode": "night"}).json()
+    nb = before["night_boundary"]
+    night_date = nb["night_date"]
+    assert nb["start"] is not None
+    assert len(nb["start_candidates"]) > 0
+    assert len(nb["end_candidates"]) > 0
+
+    chosen_start = nb["start_candidates"][0]["iso"]
+    chosen_end = nb["end_candidates"][0]["iso"]
+
+    put_resp = client.put(
+        f"/api/night-boundaries/{night_date}",
+        json={"start": chosen_start, "end": chosen_end},
+    )
+    assert put_resp.status_code == 200
+    assert put_resp.json()["start"] == chosen_start
+    assert put_resp.json()["end"] == chosen_end
+
+    during = client.get("/api/window", params={"mode": "night", "date": night_date}).json()
+    assert during["night_boundary"]["start"] == chosen_start
+    assert during["night_boundary"]["end"] == chosen_end
+    assert during["night_boundary"]["start_is_manual"] is True
+    assert during["night_boundary"]["end_is_manual"] is True
+
+    # Reset back to auto via DELETE
+    del_resp = client.delete(f"/api/night-boundaries/{night_date}")
+    assert del_resp.status_code == 200
+
+    after = client.get("/api/window", params={"mode": "night", "date": night_date}).json()
+    assert after["night_boundary"]["start_is_manual"] is False
+    assert after["night_boundary"]["end_is_manual"] is False
+
+
+
+

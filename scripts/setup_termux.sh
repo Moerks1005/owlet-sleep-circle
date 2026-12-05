@@ -30,7 +30,7 @@ echo "[4/4] Installiere Python-Abhängigkeiten aus requirements.txt ..."
 pip install --upgrade pip
 pip install -r requirements.txt
 
-chmod +x scripts/start.sh scripts/setup_termux.sh
+chmod +x scripts/start.sh scripts/setup_termux.sh scripts/setup_cloudflare.sh
 
 echo ""
 echo "============================================================"

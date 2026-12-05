@@ -104,6 +104,7 @@ async def _extract_day_sleep_structure(
         now=now,
     )
     episodes = _merge_sleep_episodes(analysis.get("segments", []))
+    nb = analysis.get("night_boundary") or {}
 
     day_0430 = datetime(target_date.year, target_date.month, target_date.day, 4, 30, 0)
     day_0630 = datetime(target_date.year, target_date.month, target_date.day, 6, 30, 0)
@@ -113,35 +114,49 @@ async def _extract_day_sleep_structure(
     day_1830 = datetime(target_date.year, target_date.month, target_date.day, 18, 30, 0)
     day_2230 = datetime(target_date.year, target_date.month, target_date.day, 22, 30, 0)
 
-    # 1. Detect morning wake-up (end of last night's sleep after 04:30)
+    # 1. Detect morning wake-up (prefer user's explicit night_boundary end if set)
     last_night_end: datetime | None = None
     morning_wake_dt: datetime | None = None
-    for ep in episodes:
-        if ep["is_manual"]:
-            continue
-        if ep["start_dt"] >= day_1000:
-            break
-        if ep["start_dt"] < day_0630:
-            last_night_end = ep["end_dt"]
-            if ep["end_dt"] >= day_0430:
-                morning_wake_dt = ep["end_dt"]
-        elif last_night_end is not None:
-            gap_min = (ep["start_dt"] - last_night_end).total_seconds() / 60.0
-            if gap_min < 60.0 and ep["end_dt"] <= day_1000:
+    if nb.get("end_is_manual") and nb.get("end"):
+        try:
+            morning_wake_dt = datetime.fromisoformat(str(nb["end"]))
+        except ValueError:
+            morning_wake_dt = None
+
+    if morning_wake_dt is None:
+        for ep in episodes:
+            if ep["is_manual"]:
+                continue
+            if ep["start_dt"] >= day_1000:
+                break
+            if ep["start_dt"] < day_0630:
                 last_night_end = ep["end_dt"]
                 if ep["end_dt"] >= day_0430:
                     morning_wake_dt = ep["end_dt"]
-            else:
-                break
+            elif last_night_end is not None:
+                gap_min = (ep["start_dt"] - last_night_end).total_seconds() / 60.0
+                if gap_min < 60.0 and ep["end_dt"] <= day_1000:
+                    last_night_end = ep["end_dt"]
+                    if ep["end_dt"] >= day_0430:
+                        morning_wake_dt = ep["end_dt"]
+                else:
+                    break
 
     morning_wake_detected = morning_wake_dt is not None
     if morning_wake_dt is None:
         morning_wake_dt = day_0700
 
-    # 2. Extract daytime naps (between morning_wake and 18:30, >= 15 min)
+    # 2. Extract daytime naps (between morning_wake and evening bedtime, >= 15 min)
     nap_search_start = morning_wake_dt if morning_wake_detected else day_0630
     daytime_naps: list[dict[str, Any]] = []
     evening_bedtime_dt: datetime | None = None
+    if nb.get("start_is_manual") and nb.get("start"):
+        try:
+            evening_bedtime_dt = datetime.fromisoformat(str(nb["start"]))
+        except ValueError:
+            evening_bedtime_dt = None
+
+    nap_upper_cutoff = evening_bedtime_dt if evening_bedtime_dt is not None else day_1830
 
     for ep in episodes:
         if active_nap_id is not None and ep.get("manual_nap_id") == active_nap_id:
@@ -151,7 +166,7 @@ async def _extract_day_sleep_structure(
                 evening_bedtime_dt = ep["start_dt"]
         if (
             ep["start_dt"] >= nap_search_start
-            and ep["start_dt"] < day_1830
+            and ep["start_dt"] < nap_upper_cutoff
             and ep["duration_min"] >= MIN_NAP_DURATION_MIN
         ):
             daytime_naps.append(ep)

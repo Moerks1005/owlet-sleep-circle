@@ -3,10 +3,13 @@
 
   const SVG_NS = 'http://www.w3.org/2000/svg';
 
+  const NO_SOCK_WAKE_NOTE = 'Socke nicht angelegt – keine weiteren Daten verfügbar';
+
   const STATE_META = {
     deep: { label: 'Tiefschlaf', colorVar: 'var(--state-deep-hi)', tagClass: 'tag-deep' },
     light: { label: 'Leichter Schlaf', colorVar: 'var(--state-light-hi)', tagClass: 'tag-light' },
     awake: { label: 'Wachphase', colorVar: 'var(--state-awake-hi)', tagClass: 'tag-awake' },
+    awake_nosock: { label: 'Wach (ohne Socke)', colorVar: 'var(--state-awake-nosock-hi)', tagClass: 'tag-awake-nosock' },
     offline: { label: 'Socke aus', colorVar: 'var(--state-offline)', tagClass: 'tag-offline' }
   };
 
@@ -27,6 +30,9 @@
     ignoredWakesExpanded: false,
     editingNap: null,       // nap object when editing in Nap Modal
     editingPhase: null,     // segment object when editing in Phase Edit Modal
+    llmDays: 14,            // selected days for LLM export
+    llmIncludeNotes: true,  // whether to include manual nap notes in LLM export
+    llmExportData: null,    // cached response from /api/export/llm
     chartZoom: 'all',       // 'all' | 'selected' | 'recent3h'
     scrubOffsetMin: null,   // active scrubber X position in minutes
     chartBounds: { start: 0, end: 900 },
@@ -45,6 +51,7 @@
     metaThemeColor: document.getElementById('meta-theme-color'),
     demoBadge: document.getElementById('demo-badge'),
     connectionBadge: document.getElementById('connection-badge'),
+    llmExportBtn: document.getElementById('llm-export-btn'),
     refreshBtn: document.getElementById('refresh-btn'),
     themeToggle: document.getElementById('theme-toggle'),
     iconSun: document.getElementById('icon-sun'),
@@ -89,9 +96,19 @@
     centerDismissWakeBtn: document.getElementById('center-dismiss-wake-btn'),
     centerMarkAwakeBtn: document.getElementById('center-mark-awake-btn'),
     centerPartialEditBtn: document.getElementById('center-partial-edit-btn'),
+    centerSetNightStartBtn: document.getElementById('center-set-night-start-btn'),
+    centerSetNightEndBtn: document.getElementById('center-set-night-end-btn'),
     centerEditNapBtn: document.getElementById('center-edit-nap-btn'),
     clearSelectionBtn: document.getElementById('clear-selection-btn'),
     legendPredict: document.getElementById('legend-predict'),
+    nightBoundaryWrap: document.getElementById('night-boundary-wrap'),
+    nightBoundaryToggle: document.getElementById('night-boundary-toggle'),
+    nightBoundarySummary: document.getElementById('night-boundary-summary'),
+    nightBoundaryMenu: document.getElementById('night-boundary-menu'),
+    nbResetStartBtn: document.getElementById('nb-reset-start-btn'),
+    nbResetEndBtn: document.getElementById('nb-reset-end-btn'),
+    nbStartChips: document.getElementById('nb-start-chips'),
+    nbEndChips: document.getElementById('nb-end-chips'),
     circleQuickStrip: document.getElementById('circle-quick-strip'),
 
     dayplanCard: document.getElementById('dayplan-card'),
@@ -101,6 +118,7 @@
     napTimerLabel: document.getElementById('nap-timer-label'),
     addNapBtn: document.getElementById('add-nap-btn'),
     dayplanTimeline: document.getElementById('dayplan-timeline'),
+    dayplanLlmBtn: document.getElementById('dayplan-llm-btn'),
 
     summaryWindowRange: document.getElementById('summary-window-range'),
     kpiDeepSleep: document.getElementById('kpi-deep-sleep'),
@@ -110,6 +128,7 @@
     barDeep: document.getElementById('bar-deep'),
     barLight: document.getElementById('bar-light'),
     barAwake: document.getElementById('bar-awake'),
+    barAwakeNosock: document.getElementById('bar-awake-nosock'),
     barOffline: document.getElementById('bar-offline'),
 
     wakeCountBadge: document.getElementById('wake-count-badge'),
@@ -175,7 +194,20 @@
     phaseEditStart: document.getElementById('phase-edit-start'),
     phaseEditEnd: document.getElementById('phase-edit-end'),
     phaseEditStatus: document.getElementById('phase-edit-status'),
-    savePhaseEditBtn: document.getElementById('save-phase-edit-btn')
+    savePhaseEditBtn: document.getElementById('save-phase-edit-btn'),
+
+    llmModal: document.getElementById('llm-modal'),
+    closeLlmBtn: document.getElementById('close-llm-btn'),
+    llmDaysSwitch: document.getElementById('llm-days-switch'),
+    llmIncludeNotes: document.getElementById('llm-include-notes'),
+    llmStatsBar: document.getElementById('llm-stats-bar'),
+    llmPreviewText: document.getElementById('llm-preview-text'),
+    llmModalStatus: document.getElementById('llm-modal-status'),
+    llmCopyBtn: document.getElementById('llm-copy-btn'),
+    llmOpenGeminiBtn: document.getElementById('llm-open-gemini-btn'),
+    llmOpenClaudeBtn: document.getElementById('llm-open-claude-btn'),
+    llmDownloadTxtBtn: document.getElementById('llm-download-txt-btn'),
+    llmDownloadJsonBtn: document.getElementById('llm-download-json-btn')
   };
 
   // =========================================================================
@@ -244,6 +276,35 @@
 
   function getStateMeta(state) {
     return STATE_META[state] || STATE_META.offline;
+  }
+
+  function isNoSockWake(seg) {
+    return Boolean(seg && seg.state === 'awake' && seg.sock_worn === false);
+  }
+
+  function getSegmentMeta(seg) {
+    if (!seg) return STATE_META.offline;
+    if (isNoSockWake(seg)) return STATE_META.awake_nosock;
+    return getStateMeta(seg.state);
+  }
+
+  function inferWakePeriod(isoStr) {
+    if (!isoStr) return 'night';
+    const d = new Date(isoStr);
+    if (Number.isNaN(d.getTime())) return 'night';
+    const h = d.getHours();
+    return (h >= 18 || h < 8) ? 'night' : 'day';
+  }
+
+  function getWakePeriod(item) {
+    if (item && (item.wake_period === 'night' || item.wake_period === 'day')) {
+      return item.wake_period;
+    }
+    return inferWakePeriod(item && item.start);
+  }
+
+  function getWakePeriodLabel(period) {
+    return period === 'day' ? 'Wach am Tag' : 'Nächtliches Aufwachen';
   }
 
   function createSvgEl(tag, attrs = {}) {
@@ -649,6 +710,7 @@
     dom.summaryWindowRange.textContent = `${startLabel} – ${endLabel}`;
 
     renderSleepCircle(data);
+    renderNightBoundaryMenu(data);
     renderCenterReadout(data);
     renderSummary(data);
     renderWakeEventsList(data);
@@ -1050,7 +1112,10 @@
       const startDeg = minToDeg(startMin);
       const endDeg = minToDeg(endMin);
       const isSelected = appState.selectedSegId != null && String(seg.id) === String(appState.selectedSegId);
-      const meta = getStateMeta(seg.state);
+      const meta = getSegmentMeta(seg);
+      const segLabel = seg.state === 'awake'
+        ? `${getWakePeriodLabel(getWakePeriod(seg))}${isNoSockWake(seg) ? ' (ohne Socke)' : ''}`
+        : meta.label;
 
       const path = createSvgEl('path', {
         d: describeArc(cx, cy, R, startDeg, endDeg),
@@ -1061,7 +1126,7 @@
         class: `ring-arc${hasSelection && !isSelected ? ' dimmed' : ''}`,
         tabindex: '0',
         role: 'button',
-        'aria-label': `${meta.label}, ${formatTimeHHMM(seg.start)} bis ${formatTimeHHMM(seg.end)}, ${formatDurationMin(seg.duration_min)}`
+        'aria-label': `${segLabel}, ${formatTimeHHMM(seg.start)} bis ${formatTimeHHMM(seg.end)}, ${formatDurationMin(seg.duration_min)}`
       });
 
       const handleSelect = (ev) => {
@@ -1255,6 +1320,9 @@
         const startMin = Number(w.start_offset_min ?? 0);
         const anchorDeg = minToDeg(startMin);
         const isSelected = appState.selectedSegId != null && String(w.id) === String(appState.selectedSegId);
+        const noSock = w.sock_worn === false;
+        const pinColor = noSock ? 'var(--state-awake-nosock-hi)' : 'var(--state-awake-hi)';
+        const periodLabel = getWakePeriodLabel(getWakePeriod(w));
 
         const selectWake = (ev) => {
           if (ev) ev.stopPropagation();
@@ -1265,7 +1333,7 @@
           class: 'wake-marker-group',
           role: 'button',
           tabindex: '0',
-          'aria-label': `Wachphase um ${formatTimeHHMM(w.start)}, ${formatDurationMin(w.duration_min)}`
+          'aria-label': `${periodLabel}${noSock ? ' (ohne Socke)' : ''} um ${formatTimeHHMM(w.start)}, ${formatDurationMin(w.duration_min)}`
         });
 
         const pinPos = polarToCartesian(cx, cy, R, anchorDeg);
@@ -1276,7 +1344,7 @@
           cy: pinPos.y.toFixed(2),
           r: isSelected ? 7.5 : 5.5,
           fill: 'var(--wake-pin-bg)',
-          stroke: 'var(--state-awake-hi)',
+          stroke: pinColor,
           'stroke-width': isSelected ? 3 : 2.4
         }));
 
@@ -1284,7 +1352,7 @@
           cx: outerEdge.x.toFixed(2),
           cy: outerEdge.y.toFixed(2),
           r: isSelected ? 3 : 2,
-          fill: 'var(--state-awake-hi)'
+          fill: pinColor
         }));
 
         g.addEventListener('click', selectWake);
@@ -1298,7 +1366,7 @@
         wakesGroup.appendChild(g);
 
         quickChips.unshift({
-          kind: 'wake',
+          kind: noSock ? 'wake-nosock' : 'wake',
           label: formatTimeHHMM(w.start),
           active: isSelected,
           onClick: selectWake
@@ -1317,7 +1385,7 @@
         dom.circleQuickStrip.classList.remove('hidden');
         // Order: wakes chronologically, then predicted naps, then bedtime
         const ordered = [
-          ...quickChips.filter((c) => c.kind === 'wake').reverse(),
+          ...quickChips.filter((c) => c.kind === 'wake' || c.kind === 'wake-nosock').reverse(),
           ...quickChips.filter((c) => c.kind === 'predict'),
           ...quickChips.filter((c) => c.kind === 'bedtime')
         ];
@@ -1378,6 +1446,8 @@
       dom.centerDismissWakeBtn.classList.add('hidden');
       dom.centerMarkAwakeBtn.classList.add('hidden');
       dom.centerPartialEditBtn.classList.add('hidden');
+      if (dom.centerSetNightStartBtn) dom.centerSetNightStartBtn.classList.add('hidden');
+      if (dom.centerSetNightEndBtn) dom.centerSetNightEndBtn.classList.add('hidden');
       dom.centerEditNapBtn.classList.add('hidden');
 
       dom.selectedStateBadge.className = 'center-state-tag tag-predict';
@@ -1398,22 +1468,31 @@
     // 2. Selected Sleep/Wake Segment
     const selected = findSegmentById(appState.selectedSegId);
     if (selected) {
-      const meta = getStateMeta(selected.state);
+      const meta = getSegmentMeta(selected);
       const isManual = Boolean(selected.is_manual || selected.source === 'manual' || selected.manual_nap_id != null || selected.nap_id != null);
       const isSleep = selected.state === 'deep' || selected.state === 'light';
       const isAwake = selected.state === 'awake';
+      const noSock = isNoSockWake(selected);
       const canPhaseEdit = !isManual && (isSleep || isAwake);
 
       dom.centerDefault.classList.add('hidden');
       dom.centerSelected.classList.remove('hidden');
 
-      dom.selectedStateBadge.textContent = isManual ? 'Manuelles Nickerchen' : meta.label;
+      if (isManual) {
+        dom.selectedStateBadge.textContent = 'Manuelles Nickerchen';
+      } else if (isAwake) {
+        dom.selectedStateBadge.textContent = getWakePeriodLabel(getWakePeriod(selected));
+      } else {
+        dom.selectedStateBadge.textContent = meta.label;
+      }
       dom.selectedStateBadge.className = `center-state-tag ${meta.tagClass}`;
       dom.selectedTimeRange.textContent = `${formatTimeHHMM(selected.start)} – ${formatTimeHHMM(selected.end)}`;
       dom.selectedDuration.textContent = formatDurationMin(selected.duration_min);
 
       if (isManual) {
         dom.selectedVitals.textContent = selected.note ? `Notiz: ${selected.note}` : 'Manuell eingetragen';
+      } else if (noSock) {
+        dom.selectedVitals.textContent = selected.note || NO_SOCK_WAKE_NOTE;
       } else {
         const vitalsParts = [];
         if (selected.avg_hr != null) vitalsParts.push(`Ø ${Math.round(selected.avg_hr)} BPM`);
@@ -1425,6 +1504,8 @@
       dom.centerDismissWakeBtn.classList.toggle('hidden', !isAwake);
       dom.centerMarkAwakeBtn.classList.toggle('hidden', !(isSleep && !isManual));
       dom.centerPartialEditBtn.classList.toggle('hidden', !canPhaseEdit);
+      if (dom.centerSetNightStartBtn) dom.centerSetNightStartBtn.classList.toggle('hidden', !isSleep);
+      if (dom.centerSetNightEndBtn) dom.centerSetNightEndBtn.classList.toggle('hidden', !isAwake);
       dom.centerEditNapBtn.classList.toggle('hidden', !isManual);
       return;
     }
@@ -1436,12 +1517,22 @@
     const summary = data.summary || {};
     dom.centerTotalSleep.textContent = formatDurationMin(summary.total_sleep_min);
 
-    const wakeCount = summary.wake_count ?? (data.wake_events ? data.wake_events.length : 0);
-    if (wakeCount === 0) {
+    const wakeEvents = data.wake_events || [];
+    const nightCount = summary.night_wake_count ?? wakeEvents.filter((w) => getWakePeriod(w) === 'night').length;
+    const dayCount = summary.day_wake_count ?? wakeEvents.filter((w) => getWakePeriod(w) === 'day').length;
+    const totalWakes = summary.wake_count ?? wakeEvents.length;
+
+    if (totalWakes === 0) {
       dom.centerWakeCount.textContent = 'Durchgeschlafen';
       dom.centerWakeCount.className = 'center-pill pill-calm';
+    } else if (nightCount > 0 && dayCount > 0) {
+      dom.centerWakeCount.textContent = `${nightCount}× nachts · ${dayCount}× tags`;
+      dom.centerWakeCount.className = 'center-pill pill-awake';
+    } else if (nightCount > 0) {
+      dom.centerWakeCount.textContent = `${nightCount}× nachts wach`;
+      dom.centerWakeCount.className = 'center-pill pill-awake';
     } else {
-      dom.centerWakeCount.textContent = `${wakeCount}× wach`;
+      dom.centerWakeCount.textContent = `${dayCount}× tags wach`;
       dom.centerWakeCount.className = 'center-pill pill-awake';
     }
 
@@ -1510,19 +1601,22 @@
 
     const deep = Math.max(0, Number(s.deep_sleep_min || 0));
     const light = Math.max(0, Number(s.light_sleep_min || 0));
-    const awake = Math.max(0, Number(s.awake_min || 0));
+    const awakeSock = Math.max(0, Number(s.awake_sock_min ?? s.awake_min ?? 0));
+    const awakeNoSock = Math.max(0, Number(s.awake_no_sock_min || 0));
     const offline = Math.max(0, Number(s.offline_min || 0));
-    const total = deep + light + awake + offline;
+    const total = deep + light + awakeSock + awakeNoSock + offline;
 
     if (total > 0) {
       dom.barDeep.style.width = `${(deep / total) * 100}%`;
       dom.barLight.style.width = `${(light / total) * 100}%`;
-      dom.barAwake.style.width = `${(awake / total) * 100}%`;
+      dom.barAwake.style.width = `${(awakeSock / total) * 100}%`;
+      if (dom.barAwakeNosock) dom.barAwakeNosock.style.width = `${(awakeNoSock / total) * 100}%`;
       dom.barOffline.style.width = `${(offline / total) * 100}%`;
     } else {
       dom.barDeep.style.width = '0%';
       dom.barLight.style.width = '0%';
       dom.barAwake.style.width = '0%';
+      if (dom.barAwakeNosock) dom.barAwakeNosock.style.width = '0%';
       dom.barOffline.style.width = '0%';
     }
   }
@@ -1696,10 +1790,237 @@
     }
   }
 
+  function renderWakeItemElement(w) {
+    const isSelected = appState.selectedSegId != null && String(w.id) === String(appState.selectedSegId);
+    const noSock = w.sock_worn === false;
+    const item = document.createElement('div');
+    item.className = `wake-item${noSock ? ' is-no-sock' : ''}${isSelected ? ' active' : ''}`;
+    item.setAttribute('role', 'listitem');
+    item.tabIndex = 0;
+
+    const top = document.createElement('div');
+    top.className = 'wake-item-top';
+
+    const titleRow = document.createElement('div');
+    titleRow.className = 'wake-item-title-row';
+
+    const timeSpan = document.createElement('span');
+    timeSpan.className = 'wake-item-time mono';
+    timeSpan.textContent = `${formatTimeHHMM(w.start)} – ${formatTimeHHMM(w.end)}`;
+
+    const srcBadge = document.createElement('span');
+    srcBadge.className = `wake-source-badge ${noSock ? 'is-no-sock' : 'is-sock'}`;
+    srcBadge.textContent = noSock ? 'Ohne Socke' : 'Mit Socke';
+
+    titleRow.appendChild(timeSpan);
+    titleRow.appendChild(srcBadge);
+
+    const durSpan = document.createElement('span');
+    durSpan.className = 'wake-item-duration mono';
+    durSpan.textContent = formatDurationMin(w.duration_min);
+
+    top.appendChild(titleRow);
+    top.appendChild(durSpan);
+
+    const footer = document.createElement('div');
+    footer.className = 'wake-item-footer';
+
+    const meta = document.createElement('div');
+    if (noSock) {
+      meta.className = 'wake-nosock-note';
+      meta.textContent = w.note || NO_SOCK_WAKE_NOTE;
+    } else {
+      meta.className = 'wake-item-meta mono';
+      const parts = [];
+      if (w.avg_hr != null) parts.push(`Puls ${Math.round(w.avg_hr)}`);
+      if (w.min_spo2 != null) parts.push(`SpO₂ ${Math.round(w.min_spo2)}%`);
+      if (w.max_movement != null) parts.push(`Bewegung ${Math.round(w.max_movement)}`);
+      meta.textContent = parts.join(' · ') || 'Wachphase erkannt';
+    }
+
+    const actions = document.createElement('div');
+    actions.className = 'wake-item-actions';
+
+    const morningBtn = document.createElement('button');
+    morningBtn.type = 'button';
+    morningBtn.className = 'wake-morning-btn';
+    morningBtn.title = 'Beginn dieser Wachphase als Morgen-Aufwachen (Ende des Nachtschlafes) setzen';
+    morningBtn.textContent = '☀️ Aufgestanden';
+    morningBtn.addEventListener('click', (ev) => {
+      ev.stopPropagation();
+      morningBtn.disabled = true;
+      setNightBoundaryFromSegment('end', w.start);
+    });
+
+    const partialBtn = document.createElement('button');
+    partialBtn.type = 'button';
+    partialBtn.className = 'wake-partial-btn';
+    partialBtn.title = 'Nur einen Teilbereich dieser Wachphase bearbeiten';
+    partialBtn.textContent = 'Teilbereich…';
+    partialBtn.addEventListener('click', (ev) => {
+      ev.stopPropagation();
+      openPhaseEditModal({ ...w, state: 'awake' }, 'light');
+    });
+
+    const dismissBtn = document.createElement('button');
+    dismissBtn.type = 'button';
+    dismissBtn.className = 'wake-dismiss-btn';
+    dismissBtn.title = 'Ganze Wachphase entfernen (als Schlaf werten)';
+    dismissBtn.textContent = '✓ War Schlaf';
+    dismissBtn.addEventListener('click', (ev) => {
+      ev.stopPropagation();
+      dismissBtn.disabled = true;
+      dismissWakeEvent(w);
+    });
+
+    actions.appendChild(morningBtn);
+    actions.appendChild(partialBtn);
+    actions.appendChild(dismissBtn);
+
+    footer.appendChild(meta);
+    footer.appendChild(actions);
+
+    item.appendChild(top);
+    item.appendChild(footer);
+
+    const onToggle = () => {
+      if (String(appState.selectedSegId) === String(w.id)) {
+        clearSegmentSelection();
+      } else {
+        selectSegmentAndFocus(w.id, { focusChart: true });
+      }
+    };
+    item.addEventListener('click', onToggle);
+    item.addEventListener('keydown', (ev) => {
+      if (ev.key === 'Enter' || ev.key === ' ') {
+        ev.preventDefault();
+        onToggle();
+      }
+    });
+
+    return item;
+  }
+
+  function resolveNightDateForBoundary(kind, data) {
+    const nb = (data && data.night_boundary) || {};
+    if (data && data.mode === 'day24') {
+      if (kind === 'end') {
+        return nb.morning_night_date || (data.date ? addDaysIso(data.date, -1) : formatDateIso(new Date()));
+      }
+      return nb.evening_night_date || data.date || formatDateIso(new Date());
+    }
+    return nb.night_date || (data && data.date) || formatDateIso(new Date());
+  }
+
+  async function saveNightBoundary(nightDate, payload) {
+    if (!nightDate) return;
+    try {
+      await apiFetch(`/api/night-boundaries/${encodeURIComponent(nightDate)}`, {
+        method: 'PUT',
+        body: JSON.stringify(payload)
+      });
+      await refreshAllData({ preserveSelection: false });
+    } catch (err) {
+      console.error('Fehler beim Speichern der Nachtschlaf-Grenze:', err);
+    }
+  }
+
+  async function setNightBoundaryFromSegment(kind, isoTimestamp) {
+    const data = appState.windowData;
+    if (!data || !isoTimestamp) return;
+    const nightDate = resolveNightDateForBoundary(kind, data);
+    const payload = kind === 'start' ? { start: isoTimestamp } : { end: isoTimestamp };
+    await saveNightBoundary(nightDate, payload);
+  }
+
+  function renderNightBoundaryMenu(data) {
+    if (!dom.nightBoundaryWrap) return;
+    const nb = data && data.night_boundary;
+    const hasCandidates = nb && (
+      (nb.start_candidates && nb.start_candidates.length > 0) ||
+      (nb.end_candidates && nb.end_candidates.length > 0) ||
+      nb.start || nb.end
+    );
+    if (!hasCandidates) {
+      dom.nightBoundaryWrap.classList.add('hidden');
+      return;
+    }
+
+    dom.nightBoundaryWrap.classList.remove('hidden');
+    const startTxt = nb.start ? formatTimeHHMM(nb.start) : '--:--';
+    const endTxt = nb.end ? formatTimeHHMM(nb.end) : 'offen';
+    const manualMark = (nb.start_is_manual || nb.end_is_manual) ? ' · angepasst' : '';
+    if (data.mode === 'day24') {
+      dom.nightBoundarySummary.textContent = `☀️ Aufgestanden ${endTxt} · 🌙 Nachtstart ${startTxt}${manualMark}`;
+    } else {
+      dom.nightBoundarySummary.textContent = `🌙 Nachtschlaf: ${startTxt} – ${endTxt}${manualMark}`;
+    }
+
+    if (dom.nbResetStartBtn) {
+      dom.nbResetStartBtn.classList.toggle('hidden', !nb.start_is_manual);
+    }
+    if (dom.nbResetEndBtn) {
+      dom.nbResetEndBtn.classList.toggle('hidden', !nb.end_is_manual);
+    }
+
+    // Start candidates (detected sleep episodes)
+    if (dom.nbStartChips) {
+      dom.nbStartChips.innerHTML = '';
+      const starts = nb.start_candidates || [];
+      if (starts.length === 0) {
+        dom.nbStartChips.innerHTML = '<span class="nb-empty">Noch keine Schlafphase erkannt</span>';
+      } else {
+        const startNightDate = resolveNightDateForBoundary('start', data);
+        for (const c of starts) {
+          const isActive = nb.start && c.iso === nb.start;
+          const btn = document.createElement('button');
+          btn.type = 'button';
+          btn.className = `nb-chip mono${isActive ? ' is-active' : ''}`;
+          btn.innerHTML = `<span>${c.label}</span><span class="nb-chip-sub">(${formatDurationMin(c.duration_min)})</span>`;
+          btn.addEventListener('click', () => saveNightBoundary(startNightDate, { start: c.iso }));
+          dom.nbStartChips.appendChild(btn);
+        }
+      }
+    }
+
+    // End candidates (detected wake phases)
+    if (dom.nbEndChips) {
+      dom.nbEndChips.innerHTML = '';
+      const ends = nb.end_candidates || [];
+      if (ends.length === 0) {
+        dom.nbEndChips.innerHTML = '<span class="nb-empty">Noch keine Aufwachphase erkannt</span>';
+      } else {
+        const endNightDate = resolveNightDateForBoundary('end', data);
+        for (const c of ends) {
+          const isActive = nb.end && c.iso === nb.end;
+          const btn = document.createElement('button');
+          btn.type = 'button';
+          btn.className = `nb-chip mono${isActive ? ' is-active' : ''}`;
+          btn.innerHTML = `<span>${c.label}</span><span class="nb-chip-sub">(${formatDurationMin(c.duration_min)})</span>`;
+          btn.addEventListener('click', () => saveNightBoundary(endNightDate, { end: c.iso }));
+          dom.nbEndChips.appendChild(btn);
+        }
+      }
+    }
+  }
+
   function renderWakeEventsList(data) {
     const wakes = data.wake_events || [];
     dom.wakeCountBadge.textContent = String(wakes.length);
     dom.wakeEventsList.innerHTML = '';
+
+    const nb = data.night_boundary || {};
+    let nightRangeTxt = '';
+    if (data.mode === 'night' && nb.start) {
+      const s = formatTimeHHMM(nb.start);
+      const e = nb.end ? formatTimeHHMM(nb.end) : 'offen';
+      nightRangeTxt = ` (${s}–${e})`;
+    } else if (data.mode === 'day24' && (nb.end || nb.start)) {
+      const parts = [];
+      if (nb.end) parts.push(`bis ${formatTimeHHMM(nb.end)}`);
+      if (nb.start) parts.push(`ab ${formatTimeHHMM(nb.start)}`);
+      if (parts.length) nightRangeTxt = ` (${parts.join(', ')})`;
+    }
 
     if (wakes.length === 0) {
       const empty = document.createElement('div');
@@ -1707,87 +2028,27 @@
       empty.textContent = 'Durchgeschlafen – keine Wachphasen in diesem Zeitraum erkannt.';
       dom.wakeEventsList.appendChild(empty);
     } else {
-      for (const w of wakes) {
-        const isSelected = appState.selectedSegId != null && String(w.id) === String(appState.selectedSegId);
-        const item = document.createElement('div');
-        item.className = `wake-item${isSelected ? ' active' : ''}`;
-        item.setAttribute('role', 'listitem');
-        item.tabIndex = 0;
+      const nightWakes = wakes.filter((w) => getWakePeriod(w) === 'night');
+      const dayWakes = wakes.filter((w) => getWakePeriod(w) === 'day');
 
-        const top = document.createElement('div');
-        top.className = 'wake-item-top';
+      if (nightWakes.length > 0) {
+        const hdr = document.createElement('div');
+        hdr.className = 'wake-group-header';
+        hdr.innerHTML = `<span>🌙 Nächtliches Aufwachen${nightRangeTxt}</span><span class="wake-group-count mono">${nightWakes.length}×</span>`;
+        dom.wakeEventsList.appendChild(hdr);
+        for (const w of nightWakes) {
+          dom.wakeEventsList.appendChild(renderWakeItemElement(w));
+        }
+      }
 
-        const timeSpan = document.createElement('span');
-        timeSpan.className = 'wake-item-time mono';
-        timeSpan.textContent = `${formatTimeHHMM(w.start)} – ${formatTimeHHMM(w.end)}`;
-
-        const durSpan = document.createElement('span');
-        durSpan.className = 'wake-item-duration mono';
-        durSpan.textContent = formatDurationMin(w.duration_min);
-
-        top.appendChild(timeSpan);
-        top.appendChild(durSpan);
-
-        const footer = document.createElement('div');
-        footer.className = 'wake-item-footer';
-
-        const meta = document.createElement('div');
-        meta.className = 'wake-item-meta mono';
-        const parts = [];
-        if (w.avg_hr != null) parts.push(`Puls ${Math.round(w.avg_hr)}`);
-        if (w.min_spo2 != null) parts.push(`SpO₂ ${Math.round(w.min_spo2)}%`);
-        if (w.max_movement != null) parts.push(`Bewegung ${Math.round(w.max_movement)}`);
-        meta.textContent = parts.join(' · ') || 'Wachphase erkannt';
-
-        const actions = document.createElement('div');
-        actions.className = 'wake-item-actions';
-
-        const partialBtn = document.createElement('button');
-        partialBtn.type = 'button';
-        partialBtn.className = 'wake-partial-btn';
-        partialBtn.title = 'Nur einen Teilbereich dieser Wachphase bearbeiten';
-        partialBtn.textContent = 'Teilbereich…';
-        partialBtn.addEventListener('click', (ev) => {
-          ev.stopPropagation();
-          openPhaseEditModal({ ...w, state: 'awake' }, 'light');
-        });
-
-        const dismissBtn = document.createElement('button');
-        dismissBtn.type = 'button';
-        dismissBtn.className = 'wake-dismiss-btn';
-        dismissBtn.title = 'Ganze Wachphase entfernen (als Schlaf werten)';
-        dismissBtn.textContent = '✓ War Schlaf';
-        dismissBtn.addEventListener('click', (ev) => {
-          ev.stopPropagation();
-          dismissBtn.disabled = true;
-          dismissWakeEvent(w);
-        });
-
-        actions.appendChild(partialBtn);
-        actions.appendChild(dismissBtn);
-
-        footer.appendChild(meta);
-        footer.appendChild(actions);
-
-        item.appendChild(top);
-        item.appendChild(footer);
-
-        const onToggle = () => {
-          if (String(appState.selectedSegId) === String(w.id)) {
-            clearSegmentSelection();
-          } else {
-            selectSegmentAndFocus(w.id, { focusChart: true });
-          }
-        };
-        item.addEventListener('click', onToggle);
-        item.addEventListener('keydown', (ev) => {
-          if (ev.key === 'Enter' || ev.key === ' ') {
-            ev.preventDefault();
-            onToggle();
-          }
-        });
-
-        dom.wakeEventsList.appendChild(item);
+      if (dayWakes.length > 0) {
+        const hdr = document.createElement('div');
+        hdr.className = 'wake-group-header';
+        hdr.innerHTML = `<span>☀️ Wach am Tag</span><span class="wake-group-count mono">${dayWakes.length}×</span>`;
+        dom.wakeEventsList.appendChild(hdr);
+        for (const w of dayWakes) {
+          dom.wakeEventsList.appendChild(renderWakeItemElement(w));
+        }
       }
     }
 
@@ -2110,12 +2371,13 @@
       if (e <= s) continue;
       const x = ((s - bounds.start) / span) * width;
       const wPx = Math.max(2, ((e - s) / span) * width);
+      const fill = w.sock_worn === false ? 'var(--chart-wake-nosock-band)' : 'var(--chart-wake-band)';
       svg.appendChild(createSvgEl('rect', {
         x: x.toFixed(2),
         y: 0,
         width: wPx.toFixed(2),
         height,
-        fill: 'var(--chart-wake-band)'
+        fill
       }));
     }
   }
@@ -2561,6 +2823,138 @@
   }
 
   // =========================================================================
+  // Anonymized LLM Export Modal (Gemini / Claude, 100% Free)
+  // =========================================================================
+
+  function showLlmStatus(message, isError = false) {
+    if (!dom.llmModalStatus) return;
+    dom.llmModalStatus.textContent = message;
+    dom.llmModalStatus.className = `settings-status ${isError ? 'is-error' : 'is-ok'}`;
+    dom.llmModalStatus.classList.remove('hidden');
+  }
+
+  function hideLlmStatus() {
+    if (dom.llmModalStatus) dom.llmModalStatus.classList.add('hidden');
+  }
+
+  async function copyTextToClipboard(text) {
+    if (navigator.clipboard && window.isSecureContext) {
+      await navigator.clipboard.writeText(text);
+      return true;
+    }
+    // Fallback for plain HTTP LAN URLs (e.g. http://192.168.x.x:8080)
+    const ta = document.createElement('textarea');
+    ta.value = text;
+    ta.style.position = 'fixed';
+    ta.style.left = '-9999px';
+    ta.style.top = '0';
+    document.body.appendChild(ta);
+    ta.focus();
+    ta.select();
+    let ok = false;
+    try {
+      ok = document.execCommand('copy');
+    } finally {
+      document.body.removeChild(ta);
+    }
+    return ok;
+  }
+
+  function triggerFileDownload(filename, content, mimeType) {
+    const blob = new Blob([content], { type: mimeType });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = filename;
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+  }
+
+  async function loadLlmExport() {
+    hideLlmStatus();
+    if (!dom.llmPreviewText || !dom.llmStatsBar) return;
+
+    dom.llmStatsBar.textContent = 'Erstelle anonymisierten Export…';
+    dom.llmPreviewText.value = '';
+    dom.llmCopyBtn.disabled = true;
+    dom.llmOpenGeminiBtn.disabled = true;
+    dom.llmOpenClaudeBtn.disabled = true;
+    dom.llmDownloadTxtBtn.disabled = true;
+    dom.llmDownloadJsonBtn.disabled = true;
+
+    try {
+      const params = new URLSearchParams({
+        days: String(appState.llmDays),
+        include_notes: appState.llmIncludeNotes ? 'true' : 'false'
+      });
+      const data = await apiFetch(`/api/export/llm?${params.toString()}`);
+      appState.llmExportData = data;
+      const st = data.stats || {};
+      dom.llmPreviewText.value = data.prompt_markdown || '';
+      dom.llmStatsBar.textContent =
+        `${st.days_with_data ?? 0} Tage mit Daten · ${st.total_naps ?? 0} Nickerchen · ` +
+        `${st.total_night_wakes ?? 0}× nachts wach · ca. ${st.approx_tokens ?? 0} Tokens`;
+
+      const hasPrompt = Boolean(data.prompt_markdown);
+      dom.llmCopyBtn.disabled = !hasPrompt;
+      dom.llmOpenGeminiBtn.disabled = !hasPrompt;
+      dom.llmOpenClaudeBtn.disabled = !hasPrompt;
+      dom.llmDownloadTxtBtn.disabled = !hasPrompt;
+      dom.llmDownloadJsonBtn.disabled = !data.anonymized_data;
+    } catch (err) {
+      dom.llmStatsBar.textContent = 'Export konnte nicht geladen werden.';
+      showLlmStatus(`Fehler beim Erstellen des Exports: ${err.message}`, true);
+    }
+  }
+
+  function openLlmModal() {
+    if (!dom.llmModal) return;
+    if (dom.llmIncludeNotes) {
+      dom.llmIncludeNotes.checked = appState.llmIncludeNotes;
+    }
+    if (dom.llmDaysSwitch) {
+      dom.llmDaysSwitch.querySelectorAll('.segmented-btn').forEach((btn) => {
+        btn.classList.toggle('active', Number(btn.dataset.days) === appState.llmDays);
+      });
+    }
+    dom.llmModal.classList.remove('hidden');
+    loadLlmExport();
+  }
+
+  function closeLlmModal() {
+    if (dom.llmModal) dom.llmModal.classList.add('hidden');
+  }
+
+  async function handleCopyLlmPrompt(openUrl = null, targetName = '') {
+    const text = (appState.llmExportData && appState.llmExportData.prompt_markdown) || dom.llmPreviewText.value;
+    if (!text) return;
+    try {
+      const copied = await copyTextToClipboard(text);
+      if (openUrl) {
+        window.open(openUrl, '_blank', 'noopener,noreferrer');
+        showLlmStatus(
+          copied
+            ? `Anonymisierter Prompt kopiert! Einfach in ${targetName} einfügen (Strg+V / Einfügen).`
+            : `${targetName} geöffnet. Falls Kopieren blockiert wurde, bitte Text oben manuell kopieren.`,
+          !copied
+        );
+      } else {
+        showLlmStatus(
+          copied
+            ? 'Anonymisierter Prompt in die Zwischenablage kopiert! Einfach in Gemini oder Claude einfügen.'
+            : 'Automatisches Kopieren nicht möglich – bitte Text im Vorschaufeld markieren und kopieren.',
+          !copied
+        );
+      }
+    } catch (_) {
+      if (openUrl) window.open(openUrl, '_blank', 'noopener,noreferrer');
+      showLlmStatus('Bitte Text im Vorschaufeld markieren und manuell kopieren.', true);
+    }
+  }
+
+  // =========================================================================
   // Event Wiring & App Bootstrap
   // =========================================================================
 
@@ -2578,6 +2972,67 @@
       const next = dom.html.dataset.theme === 'light' ? 'dark' : 'light';
       applyTheme(next);
     });
+
+    if (dom.llmExportBtn) {
+      dom.llmExportBtn.addEventListener('click', openLlmModal);
+    }
+    if (dom.dayplanLlmBtn) {
+      dom.dayplanLlmBtn.addEventListener('click', openLlmModal);
+    }
+    if (dom.closeLlmBtn) {
+      dom.closeLlmBtn.addEventListener('click', closeLlmModal);
+    }
+    if (dom.llmModal) {
+      dom.llmModal.addEventListener('click', (ev) => {
+        if (ev.target === dom.llmModal) closeLlmModal();
+      });
+    }
+    if (dom.llmDaysSwitch) {
+      dom.llmDaysSwitch.addEventListener('click', (ev) => {
+        const btn = ev.target.closest('.segmented-btn');
+        if (!btn || btn.dataset.days == null) return;
+        const nextDays = Number(btn.dataset.days);
+        if (Number.isNaN(nextDays) || nextDays === appState.llmDays) return;
+        appState.llmDays = nextDays;
+        dom.llmDaysSwitch.querySelectorAll('.segmented-btn').forEach((b) => {
+          b.classList.toggle('active', Number(b.dataset.days) === appState.llmDays);
+        });
+        loadLlmExport();
+      });
+    }
+    if (dom.llmIncludeNotes) {
+      dom.llmIncludeNotes.addEventListener('change', () => {
+        appState.llmIncludeNotes = Boolean(dom.llmIncludeNotes.checked);
+        loadLlmExport();
+      });
+    }
+    if (dom.llmCopyBtn) {
+      dom.llmCopyBtn.addEventListener('click', () => handleCopyLlmPrompt());
+    }
+    if (dom.llmOpenGeminiBtn) {
+      dom.llmOpenGeminiBtn.addEventListener('click', () => handleCopyLlmPrompt('https://gemini.google.com/app', 'Gemini'));
+    }
+    if (dom.llmOpenClaudeBtn) {
+      dom.llmOpenClaudeBtn.addEventListener('click', () => handleCopyLlmPrompt('https://claude.ai/new', 'Claude'));
+    }
+    if (dom.llmDownloadTxtBtn) {
+      dom.llmDownloadTxtBtn.addEventListener('click', () => {
+        const text = (appState.llmExportData && appState.llmExportData.prompt_markdown) || dom.llmPreviewText.value;
+        if (!text) return;
+        const stamp = formatDateIso(new Date());
+        triggerFileDownload(`schlafanalyse-anonym-${stamp}.txt`, text, 'text/plain;charset=utf-8');
+        showLlmStatus('Anonymisierter Prompt als .txt heruntergeladen.', false);
+      });
+    }
+    if (dom.llmDownloadJsonBtn) {
+      dom.llmDownloadJsonBtn.addEventListener('click', () => {
+        const obj = appState.llmExportData && appState.llmExportData.anonymized_data;
+        if (!obj) return;
+        const stamp = formatDateIso(new Date());
+        triggerFileDownload(`schlafdaten-anonym-${stamp}.json`, JSON.stringify(obj, null, 2), 'application/json;charset=utf-8');
+        showLlmStatus('Anonymisierte Rohdaten als .json heruntergeladen.', false);
+      });
+    }
 
     dom.refreshBtn.addEventListener('click', async () => {
       dom.refreshBtn.classList.add('spinning');
@@ -2664,6 +3119,47 @@
       }
     });
 
+    if (dom.centerSetNightStartBtn) {
+      dom.centerSetNightStartBtn.addEventListener('click', (ev) => {
+        ev.stopPropagation();
+        const sel = findSegmentById(appState.selectedSegId);
+        if (sel && (sel.state === 'deep' || sel.state === 'light') && sel.start) {
+          setNightBoundaryFromSegment('start', sel.start);
+        }
+      });
+    }
+
+    if (dom.centerSetNightEndBtn) {
+      dom.centerSetNightEndBtn.addEventListener('click', (ev) => {
+        ev.stopPropagation();
+        const sel = findSegmentById(appState.selectedSegId);
+        if (sel && sel.state === 'awake' && sel.start) {
+          setNightBoundaryFromSegment('end', sel.start);
+        }
+      });
+    }
+
+    if (dom.nightBoundaryToggle && dom.nightBoundaryMenu) {
+      dom.nightBoundaryToggle.addEventListener('click', () => {
+        const isHidden = dom.nightBoundaryMenu.classList.toggle('hidden');
+        dom.nightBoundaryToggle.setAttribute('aria-expanded', isHidden ? 'false' : 'true');
+      });
+    }
+
+    if (dom.nbResetStartBtn) {
+      dom.nbResetStartBtn.addEventListener('click', () => {
+        const nd = resolveNightDateForBoundary('start', appState.windowData);
+        saveNightBoundary(nd, { start: null });
+      });
+    }
+
+    if (dom.nbResetEndBtn) {
+      dom.nbResetEndBtn.addEventListener('click', () => {
+        const nd = resolveNightDateForBoundary('end', appState.windowData);
+        saveNightBoundary(nd, { end: null });
+      });
+    }
+
     dom.centerEditNapBtn.addEventListener('click', (ev) => {
       ev.stopPropagation();
       const sel = findSegmentById(appState.selectedSegId);
@@ -2677,6 +3173,11 @@
         if (!dom.settingsModal.classList.contains('hidden')) closeSettingsModal();
         if (!dom.napModal.classList.contains('hidden')) closeNapModal();
         if (!dom.phaseEditModal.classList.contains('hidden')) closePhaseEditModal();
+        if (dom.llmModal && !dom.llmModal.classList.contains('hidden')) closeLlmModal();
+        if (dom.nightBoundaryMenu && !dom.nightBoundaryMenu.classList.contains('hidden')) {
+          dom.nightBoundaryMenu.classList.add('hidden');
+          if (dom.nightBoundaryToggle) dom.nightBoundaryToggle.setAttribute('aria-expanded', 'false');
+        }
         if (!dom.dayPickerPopover.classList.contains('hidden')) dom.dayPickerPopover.classList.add('hidden');
       }
     });

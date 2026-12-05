@@ -102,3 +102,38 @@ Anschließend im Browser `http://localhost:8080` öffnen.
 ```bash
 pytest -v
 ```
+
+---
+
+## Fernzugriff von unterwegs (ohne VPN) mit Cloudflare Tunnel & Access
+
+Mit **Cloudflare Tunnel + Cloudflare Access (Zero Trust)** kannst du von unterwegs sicher per HTTPS auf *Owlet Schlafkreis* zugreifen – **ohne VPN am Handy**, **ohne Port-Freigabe im Router** und dauerhaft kostenlos im Cloudflare-Free-Tarif (du benötigst lediglich eine eigene Domain).
+
+### 1. Domain bei Cloudflare einbinden (einmalig)
+1. Kostenloses Konto auf [dash.cloudflare.com](https://dash.cloudflare.com) anlegen.
+2. Eigene Domain hinzufügen (Free-Plan) und die Nameserver bei deinem Domain-Anbieter auf Cloudflare umstellen.
+
+### 2. Cloudflare Tunnel anlegen
+1. Öffne **Cloudflare Zero Trust** ([one.dash.cloudflare.com](https://one.dash.cloudflare.com)) → **Networks → Tunnels → Create a tunnel → Cloudflared**.
+2. Vergib einen Namen (z. B. `owlet-tablet`) und kopiere den angezeigten **Tunnel-Token** (`eyJh...`).
+3. Unter **Public Hostname** eine Subdomain eintragen:
+   - **Subdomain:** z. B. `schlaf` → **Domain:** `deinedomain.de`
+   - **Service Type:** `HTTP` → **URL:** `localhost:8080`
+
+### 3. Zugriff mit Cloudflare Access absichern (wichtig!)
+Damit die Schlafdaten **nicht** öffentlich im Internet sichtbar sind:
+1. Im Zero-Trust-Dashboard: **Access → Applications → Add an application → Self-hosted**.
+2. Als Domain deine Subdomain (`schlaf.deinedomain.de`) eintragen, **Session Duration** z. B. auf `1 month` stellen.
+3. Eine **Policy** anlegen:
+   - **Action:** `Allow`
+   - **Include → Emails:** nur eure eigenen E-Mail-Adressen eintragen (z. B. Mama & Papa).
+4. Als Login-Methode ist **One-time PIN** (Einmal-Code per E-Mail) sofort aktiv – optional lässt sich auch Google-Login aktivieren.
+
+### 4. Auf dem Tablet (Termux) aktivieren
+```bash
+cd ~/owlet-sleep-circle
+chmod +x scripts/setup_cloudflare.sh
+./scripts/setup_cloudflare.sh
+```
+Das Skript installiert `cloudflared` in Termux und speichert deinen Tunnel-Token sicher in `.env`. Beim nächsten Start von `./scripts/start.sh` startet der Tunnel automatisch mit! Danach kannst du `https://schlaf.deinedomain.de` am Handy öffnen, einmalig per E-Mail-Code anmelden und als App auf den Startbildschirm legen.
+

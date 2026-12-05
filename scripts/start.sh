@@ -4,7 +4,28 @@ set -euo pipefail
 PROJECT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$PROJECT_DIR"
 
+# Optionale .env laden (z. B. CLOUDFLARE_TUNNEL_TOKEN, PORT)
+if [ -f ".env" ]; then
+    set -a
+    # shellcheck disable=SC1091
+    source ".env"
+    set +a
+fi
+
 PORT="${PORT:-8080}"
+CLOUDFLARE_TUNNEL_TOKEN="${CLOUDFLARE_TUNNEL_TOKEN:-}"
+CLOUDFLARE_PUBLIC_URL="${CLOUDFLARE_PUBLIC_URL:-}"
+CF_PID=""
+
+cleanup() {
+    if [ -n "$CF_PID" ] && kill -0 "$CF_PID" 2>/dev/null; then
+        echo ""
+        echo "[Cloudflare] Beende Tunnel (PID ${CF_PID}) ..."
+        kill "$CF_PID" 2>/dev/null || true
+        wait "$CF_PID" 2>/dev/null || true
+    fi
+}
+trap cleanup EXIT INT TERM
 
 # Virtuelle Umgebung aktivieren, falls vorhanden
 if [ -f ".venv/bin/activate" ]; then
@@ -16,6 +37,19 @@ fi
 if command -v termux-wake-lock >/dev/null 2>&1; then
     termux-wake-lock || true
     echo "[Termux] Wake-Lock aktiviert (Android hält den Dienst im Hintergrund wach)."
+fi
+
+# Optional: Cloudflare Tunnel automatisch mitstarten (Variante A)
+if [ -n "$CLOUDFLARE_TUNNEL_TOKEN" ]; then
+    if command -v cloudflared >/dev/null 2>&1; then
+        mkdir -p data
+        cloudflared tunnel --no-autoupdate run --token "$CLOUDFLARE_TUNNEL_TOKEN" > data/cloudflared.log 2>&1 &
+        CF_PID=$!
+        echo "[Cloudflare] Tunnel gestartet (PID ${CF_PID}, Log: data/cloudflared.log)."
+    else
+        echo "[Cloudflare] Warnung: CLOUDFLARE_TUNNEL_TOKEN ist gesetzt, aber 'cloudflared' ist nicht installiert."
+        echo "             Bitte ./scripts/setup_cloudflare.sh ausführen."
+    fi
 fi
 
 # Lokale WLAN-IP-Adresse ermitteln (Termux, Linux & macOS)
@@ -56,13 +90,22 @@ echo "    -> http://localhost:${PORT}"
 echo ""
 echo "  Für Smartphones im selben WLAN:"
 echo "    -> http://${LOCAL_IP}:${PORT}"
+if [ -n "$CF_PID" ]; then
+    echo ""
+    echo "  Von unterwegs (Cloudflare Tunnel aktiv):"
+    if [ -n "$CLOUDFLARE_PUBLIC_URL" ]; then
+        echo "    -> ${CLOUDFLARE_PUBLIC_URL}"
+    else
+        echo "    -> Über deine konfigurierte Cloudflare-Domain"
+    fi
+fi
 echo ""
 echo "  Zum Beenden: Strg + C drücken"
 echo "============================================================"
 echo ""
 
 if command -v uvicorn >/dev/null 2>&1; then
-    exec uvicorn app.main:app --host 0.0.0.0 --port "${PORT}"
+    uvicorn app.main:app --host 0.0.0.0 --port "${PORT}" --proxy-headers --forwarded-allow-ips="127.0.0.1"
 else
-    exec python3 -m uvicorn app.main:app --host 0.0.0.0 --port "${PORT}"
+    python3 -m uvicorn app.main:app --host 0.0.0.0 --port "${PORT}" --proxy-headers --forwarded-allow-ips="127.0.0.1"
 fi

@@ -48,6 +48,19 @@
       <div class="header-actions">
         <button
           type="button"
+          id="llm-export-btn"
+          class="icon-btn icon-btn-accent"
+          aria-label="Anonymisierte KI-Analyse für Gemini oder Claude"
+          title="KI-Analyse (Gemini / Claude)"
+        >
+          <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M12 3l1.9 5.1L19 10l-5.1 1.9L12 17l-1.9-5.1L5 10l5.1-1.9L12 3z" />
+            <path d="M19 3v4M17 5h4M5 17v4M3 19h4" />
+          </svg>
+        </button>
+
+        <button
+          type="button"
           id="refresh-btn"
           class="icon-btn"
           aria-label="Daten aktualisieren"
@@ -229,6 +242,14 @@
                       Teilbereich…
                     </button>
                   </div>
+                  <div class="center-action-row">
+                    <button type="button" id="center-set-night-start-btn" class="center-action-btn center-action-night hidden" title="Beginn dieser Schlafphase als Start des Nachtschlafes festlegen">
+                      🌙 Nachtstart
+                    </button>
+                    <button type="button" id="center-set-night-end-btn" class="center-action-btn center-action-night hidden" title="Beginn dieser Wachphase als Morgen-Aufwachen (Ende Nachtschlaf) festlegen">
+                      ☀️ Aufgestanden
+                    </button>
+                  </div>
                   <button type="button" id="center-edit-nap-btn" class="center-action-btn center-action-teal hidden">
                     Bearbeiten
                   </button>
@@ -240,6 +261,30 @@
             </div>
           </div>
 
+          <!-- One-Click Night Sleep Boundaries Bar & Quick Menu -->
+          <div id="night-boundary-wrap" class="night-boundary-wrap hidden">
+            <button type="button" id="night-boundary-toggle" class="night-boundary-bar" aria-expanded="false">
+              <span id="night-boundary-summary" class="night-boundary-summary mono">🌙 Nachtschlaf: --:-- – --:--</span>
+              <span class="night-boundary-edit-lbl">Grenzen ▾</span>
+            </button>
+            <div id="night-boundary-menu" class="night-boundary-menu hidden" role="region" aria-label="Nachtschlaf-Grenzen anpassen">
+              <div class="nb-section">
+                <div class="nb-section-header">
+                  <span class="nb-section-title">🌙 Start Nachtschlaf</span>
+                  <button type="button" id="nb-reset-start-btn" class="nb-reset-btn hidden">Auto</button>
+                </div>
+                <div id="nb-start-chips" class="nb-chips"></div>
+              </div>
+              <div class="nb-section">
+                <div class="nb-section-header">
+                  <span class="nb-section-title">☀️ Ende (Morgen-Aufwachen)</span>
+                  <button type="button" id="nb-reset-end-btn" class="nb-reset-btn hidden">Auto</button>
+                </div>
+                <div id="nb-end-chips" class="nb-chips"></div>
+              </div>
+            </div>
+          </div>
+
           <!-- Collision-free Quick-Glance Time Chips (Wachzeiten & Prognosen) -->
           <div id="circle-quick-strip" class="circle-quick-strip hidden" aria-label="Schnellübersicht Zeiten"></div>
 
@@ -247,9 +292,9 @@
           <div class="circle-legend" aria-label="Legende">
             <span class="legend-item"><span class="legend-swatch swatch-deep"></span>Tiefschlaf</span>
             <span class="legend-item"><span class="legend-swatch swatch-light"></span>Leichter Schlaf</span>
-            <span class="legend-item"><span class="legend-swatch swatch-awake"></span>Wachphase</span>
+            <span class="legend-item"><span class="legend-swatch swatch-awake"></span>Wach (Socke)</span>
+            <span class="legend-item"><span class="legend-swatch swatch-awake-nosock"></span>Wach (ohne Socke)</span>
             <span id="legend-predict" class="legend-item hidden"><span class="legend-swatch swatch-predict"></span>Prognose</span>
-            <span class="legend-item"><span class="legend-swatch swatch-offline"></span>Socke aus</span>
           </div>
         </section>
       </div>
@@ -277,6 +322,16 @@
 
           <div id="dayplan-timeline" class="dayplan-timeline" role="list">
             <div class="empty-state">Lade Tagesplan…</div>
+          </div>
+
+          <div class="dayplan-llm-cta">
+            <div class="dayplan-llm-text">
+              <strong>KI-Schlafanalyse (kostenlos)</strong>
+              <span>Anonymisierte Daten an Gemini oder Claude übergeben – für genauere Wachfenster &amp; Entwicklungsschübe.</span>
+            </div>
+            <button type="button" id="dayplan-llm-btn" class="btn btn-secondary btn-sm">
+              ✨ Exportieren
+            </button>
           </div>
         </section>
       </div>
@@ -315,6 +370,7 @@
                 <div id="bar-deep" class="sleep-bar-seg seg-deep" style="width: 0%"></div>
                 <div id="bar-light" class="sleep-bar-seg seg-light" style="width: 0%"></div>
                 <div id="bar-awake" class="sleep-bar-seg seg-awake" style="width: 0%"></div>
+                <div id="bar-awake-nosock" class="sleep-bar-seg seg-awake-nosock" style="width: 0%"></div>
                 <div id="bar-offline" class="sleep-bar-seg seg-offline" style="width: 0%"></div>
               </div>
             </div>
@@ -660,6 +716,83 @@
           <button type="submit" id="save-phase-edit-btn" class="btn btn-primary">Übernehmen</button>
         </div>
       </form>
+    </div>
+  </div>
+
+  <!-- Anonymized LLM Export Modal (Gemini / Claude, 100% Free) -->
+  <div id="llm-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="llm-modal-title">
+    <div class="modal-dialog modal-dialog-lg">
+      <div class="modal-header">
+        <h2 id="llm-modal-title" class="modal-title">✨ KI-Analyse (Gemini / Claude)</h2>
+        <button type="button" id="close-llm-btn" class="icon-btn icon-btn-sm" aria-label="Schließen">
+          <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <line x1="18" y1="6" x2="6" y2="18" />
+            <line x1="6" y1="6" x2="18" y2="18" />
+          </svg>
+        </button>
+      </div>
+
+      <div class="modal-body">
+        <div class="llm-privacy-badge">
+          <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z" />
+            <polyline points="9 12 11 14 15 10" />
+          </svg>
+          <span><strong>100 % anonymisiert &amp; kostenlos:</strong> Kein Name, keine E-Mail, kein genaues Geburtsdatum (nur Alter in Monaten/Wochen). Funktioniert direkt im kostenlosen Gemini- oder Claude-Chat ohne API-Key.</span>
+        </div>
+
+        <div class="form-section">
+          <label class="form-label">Zeitraum</label>
+          <div id="llm-days-switch" class="segmented-control" role="radiogroup" aria-label="Export-Zeitraum">
+            <button type="button" class="segmented-btn" data-days="7">7 Tage</button>
+            <button type="button" class="segmented-btn active" data-days="14">14 Tage</button>
+            <button type="button" class="segmented-btn" data-days="30">30 Tage</button>
+            <button type="button" class="segmented-btn" data-days="0">Alle</button>
+          </div>
+        </div>
+
+        <label class="llm-checkbox-row">
+          <input type="checkbox" id="llm-include-notes" checked />
+          <span>Nickerchen-Notizen einschließen (z. B. „Kinderwagen“)</span>
+        </label>
+
+        <div id="llm-stats-bar" class="llm-stats-bar mono">Lade anonymisierten Export…</div>
+
+        <div class="form-section">
+          <label for="llm-preview-text" class="form-label">Vorschau (fertiger Prompt + anonymisierte Daten)</label>
+          <textarea
+            id="llm-preview-text"
+            class="llm-preview-textarea mono"
+            rows="9"
+            readonly
+            aria-label="Vorschau des anonymisierten Prompts"
+          ></textarea>
+        </div>
+
+        <div id="llm-modal-status" class="settings-status hidden" role="status"></div>
+
+        <div class="llm-actions-grid">
+          <button type="button" id="llm-copy-btn" class="btn btn-primary btn-full">
+            📋 Prompt kopieren
+          </button>
+          <div class="llm-open-row">
+            <button type="button" id="llm-open-gemini-btn" class="btn btn-secondary">
+              ✨ Kopieren &amp; Gemini öffnen
+            </button>
+            <button type="button" id="llm-open-claude-btn" class="btn btn-secondary">
+              🧠 Kopieren &amp; Claude öffnen
+            </button>
+          </div>
+          <div class="llm-download-row">
+            <button type="button" id="llm-download-txt-btn" class="btn btn-ghost btn-sm">
+              ⬇ Als .txt laden
+            </button>
+            <button type="button" id="llm-download-json-btn" class="btn btn-ghost btn-sm">
+              ⬇ Rohdaten (.json)
+            </button>
+          </div>
+        </div>
+      </div>
     </div>
   </div>
 

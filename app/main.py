@@ -20,8 +20,10 @@ from app.database import (
     create_manual_nap,
     create_wake_override,
     delete_manual_nap,
+    delete_night_boundary,
     delete_wake_override,
     get_latest_reading,
+    get_night_boundary,
     get_settings,
     get_state_since,
     init_db,
@@ -30,7 +32,9 @@ from app.database import (
     save_settings,
     seed_demo_data,
     update_manual_nap,
+    upsert_night_boundary,
 )
+from app.llm_export import build_llm_export
 from app.owlet_collector import OwletCollector, test_owlet_connection
 from app.prediction import get_day_predictions
 from app.sleep_analysis import WindowMode, get_available_days, get_window_analysis
@@ -104,6 +108,11 @@ class WakeOverrideCreateRequest(BaseModel):
     reason: str | None = None
     target_state: Literal["light", "awake"] | None = None
     override_state: Literal["light", "awake"] | None = None
+
+
+class NightBoundaryUpdateRequest(BaseModel):
+    start: str | None = None
+    end: str | None = None
 
 
 def _format_nap(row: dict[str, Any]) -> dict[str, Any]:
@@ -351,6 +360,17 @@ def create_app(db_path: Path | str | None = None) -> FastAPI:
                 ) from exc
         return await get_day_predictions(resolved_db, date_str=date_param)
 
+    @application.get("/api/export/llm")
+    async def api_export_llm(
+        days: int = Query(default=14, ge=0, le=90),
+        include_notes: bool = Query(default=True),
+    ) -> dict[str, Any]:
+        return await build_llm_export(
+            db_path=resolved_db,
+            days=days,
+            include_notes=include_notes,
+        )
+
     @application.get("/api/naps")
     async def api_list_naps(
         date_param: str | None = Query(default=None, alias="date"),
@@ -455,6 +475,56 @@ def create_app(db_path: Path | str | None = None) -> FastAPI:
         if not deleted:
             raise HTTPException(status_code=404, detail="Eintrag nicht gefunden.")
         return {"status": "ok", "deleted_id": override_id}
+
+    @application.get("/api/night-boundaries/{night_date}")
+    async def api_get_night_boundary(night_date: str) -> dict[str, Any]:
+        try:
+            date.fromisoformat(night_date)
+        except ValueError as exc:
+            raise HTTPException(
+                status_code=400,
+                detail="Ungültiges Datumsformat. Erwartet: YYYY-MM-DD.",
+            ) from exc
+        row = await get_night_boundary(resolved_db, night_date)
+        return {
+            "night_date": night_date,
+            "start": row["start_iso"] if row else None,
+            "end": row["end_iso"] if row else None,
+        }
+
+    @application.put("/api/night-boundaries/{night_date}")
+    async def api_put_night_boundary(
+        night_date: str, payload: NightBoundaryUpdateRequest
+    ) -> dict[str, Any]:
+        fields = payload.model_fields_set
+        try:
+            row = await upsert_night_boundary(
+                resolved_db,
+                night_date=night_date,
+                start_iso=payload.start,
+                end_iso=payload.end,
+                set_start="start" in fields,
+                set_end="end" in fields,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return {
+            "night_date": row["night_date"],
+            "start": row["start_iso"],
+            "end": row["end_iso"],
+        }
+
+    @application.delete("/api/night-boundaries/{night_date}")
+    async def api_delete_night_boundary(night_date: str) -> dict[str, Any]:
+        try:
+            date.fromisoformat(night_date)
+        except ValueError as exc:
+            raise HTTPException(
+                status_code=400,
+                detail="Ungültiges Datumsformat. Erwartet: YYYY-MM-DD.",
+            ) from exc
+        await delete_night_boundary(resolved_db, night_date)
+        return {"status": "ok", "night_date": night_date}
 
     @application.get("/api/settings")
     async def api_get_settings() -> dict[str, Any]:

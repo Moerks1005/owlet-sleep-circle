@@ -9,6 +9,7 @@ import statistics
 from typing import Any, Literal
 
 from app.database import (
+    get_night_boundaries_for_dates,
     get_reading_epoch_bounds,
     get_readings_in_range,
     list_manual_naps,
@@ -97,6 +98,20 @@ def _classify_reading(reading: dict[str, Any], wake_movement_threshold: int) -> 
     return "light"
 
 
+NO_SOCK_WAKE_NOTE = "Socke nicht angelegt – keine weiteren Daten verfügbar"
+NIGHT_WAKE_START_HOUR = 18
+NIGHT_WAKE_END_HOUR = 8
+MORNING_WAKE_EARLIEST_HOUR = 4
+
+
+def _wake_period_for_epoch(epoch: int) -> Literal["night", "day"]:
+    """Fallback classifier for an epoch as 'night' (18:00–08:00) or 'day' (08:00–18:00)."""
+    dt = datetime.fromtimestamp(epoch)
+    if dt.hour >= NIGHT_WAKE_START_HOUR or dt.hour < NIGHT_WAKE_END_HOUR:
+        return "night"
+    return "day"
+
+
 def _compute_run_stats(
     seg_id: int,
     state: str,
@@ -107,6 +122,8 @@ def _compute_run_stats(
     is_manual: bool = False,
     manual_nap_id: int | None = None,
     note: str = "",
+    sock_worn: bool = True,
+    wake_period: Literal["night", "day"] | None = None,
 ) -> dict[str, Any]:
     """Compute segment timing and vital aggregates."""
     hrs = [int(r["heart_rate"]) for r in readings if r.get("heart_rate") is not None]
@@ -118,6 +135,14 @@ def _compute_run_stats(
     start_offset_min = max(0.0, (start_epoch - window_start_epoch) / 60.0)
     end_offset_min = max(start_offset_min, (end_epoch - window_start_epoch) / 60.0)
     duration_min = max(0.0, (end_epoch - start_epoch) / 60.0)
+    resolved_period = (
+        (wake_period or _wake_period_for_epoch(start_epoch))
+        if state == "awake"
+        else None
+    )
+    resolved_note = note
+    if state == "awake" and not sock_worn and not resolved_note:
+        resolved_note = NO_SOCK_WAKE_NOTE
 
     return {
         "id": seg_id,
@@ -127,6 +152,8 @@ def _compute_run_stats(
         "end_offset_min": round(end_offset_min, 2),
         "duration_min": round(duration_min, 1),
         "state": state,
+        "sock_worn": sock_worn,
+        "wake_period": resolved_period,
         "avg_hr": round(sum(hrs) / len(hrs), 1) if hrs else None,
         "min_hr": min(hrs) if hrs else None,
         "max_hr": max(hrs) if hrs else None,
@@ -136,7 +163,7 @@ def _compute_run_stats(
         "max_movement": max(mvs) if mvs else None,
         "is_manual": is_manual,
         "manual_nap_id": manual_nap_id,
-        "note": note,
+        "note": resolved_note,
     }
 
 
@@ -154,7 +181,7 @@ def _sensitivity_thresholds(
 
 
 def _merge_adjacent_runs(runs: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """Merge contiguous non-manual runs that share the same sleep state."""
+    """Merge contiguous non-manual runs that share the same sleep state and sock_worn status."""
     merged: list[dict[str, Any]] = []
     for run in runs:
         if (
@@ -162,6 +189,7 @@ def _merge_adjacent_runs(runs: list[dict[str, Any]]) -> list[dict[str, Any]]:
             and not merged[-1].get("is_manual")
             and not run.get("is_manual")
             and merged[-1]["state"] == run["state"]
+            and bool(merged[-1].get("sock_worn", True)) == bool(run.get("sock_worn", True))
             and merged[-1]["end_epoch"] == run["start_epoch"]
         ):
             merged[-1]["end_epoch"] = run["end_epoch"]
@@ -171,6 +199,196 @@ def _merge_adjacent_runs(runs: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return merged
 
 
+def _convert_offline_to_no_sock_awake(runs: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Convert offline (sock not worn) runs into awake runs with sock_worn=False."""
+    converted: list[dict[str, Any]] = []
+    for run in runs:
+        item = dict(run)
+        item["readings"] = list(run.get("readings", []))
+        if item["state"] == "offline":
+            item["state"] = "awake"
+            item["sock_worn"] = False
+            item["note"] = NO_SOCK_WAKE_NOTE
+        converted.append(item)
+    return _merge_adjacent_runs(converted)
+
+
+def _merge_sleep_episodes_from_runs(runs: list[dict[str, Any]]) -> list[tuple[int, int]]:
+    """Merge contiguous deep/light runs into (start_epoch, end_epoch) sleep episodes."""
+    episodes: list[tuple[int, int]] = []
+    for run in runs:
+        if run.get("state") not in {"deep", "light"}:
+            continue
+        s_ep = int(run["start_epoch"])
+        e_ep = int(run["end_epoch"])
+        if e_ep <= s_ep:
+            continue
+        if episodes and (s_ep - episodes[-1][1]) <= 60:
+            episodes[-1] = (episodes[-1][0], max(episodes[-1][1], e_ep))
+        else:
+            episodes.append((s_ep, e_ep))
+    return episodes
+
+
+def _detect_night_sleep_boundaries(
+    runs: list[dict[str, Any]],
+    night_date: date,
+    now_epoch: int,
+    custom_boundary: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Resolve night sleep start & morning wake-up end for a given night_date.
+
+    Automatic rules:
+    - Start: beginning of the first sleep episode starting at or after night_date 18:00.
+    - End (morning wake-up): end of the last sleep episode starting before (night_date+1) 08:00
+      and ending at or after (night_date+1) 04:00 (so waking only counts as morning wake-up
+      if the baby does not fall back asleep before 08:00).
+    User custom overrides (custom_boundary) take precedence for start and/or end.
+    """
+    next_day = night_date + timedelta(days=1)
+    evening_1800 = int(datetime(night_date.year, night_date.month, night_date.day, NIGHT_WAKE_START_HOUR, 0, 0).timestamp())
+    morning_0400 = int(datetime(next_day.year, next_day.month, next_day.day, MORNING_WAKE_EARLIEST_HOUR, 0, 0).timestamp())
+    morning_0600 = int(datetime(next_day.year, next_day.month, next_day.day, 6, 0, 0).timestamp())
+    morning_0800 = int(datetime(next_day.year, next_day.month, next_day.day, NIGHT_WAKE_END_HOUR, 0, 0).timestamp())
+
+    episodes = _merge_sleep_episodes_from_runs(runs)
+
+    # 1. Auto start: first sleep episode starting >= 18:00 (and before 06:00 next morning)
+    evening_candidates = [
+        (s, e) for (s, e) in episodes if evening_1800 <= s < morning_0600
+    ]
+    meaningful_evening = [(s, e) for (s, e) in evening_candidates if (e - s) >= 300]
+    auto_start_ep: int | None = None
+    if meaningful_evening:
+        auto_start_ep = meaningful_evening[0][0]
+    elif evening_candidates:
+        auto_start_ep = evening_candidates[0][0]
+
+    custom_start_ep = (
+        int(custom_boundary["start_epoch"])
+        if custom_boundary and custom_boundary.get("start_epoch") is not None
+        else None
+    )
+    start_is_manual = custom_start_ep is not None
+    resolved_start_ep = custom_start_ep if start_is_manual else auto_start_ep
+
+    # 2. Auto end: end of the last sleep episode starting < 08:00 next morning (and ending >= 04:00)
+    #    Only if baby is not still actively sleeping in that episode right now.
+    search_floor = resolved_start_ep if resolved_start_ep is not None else (morning_0400 - 12 * 3600)
+    morning_candidates = [
+        (s, e)
+        for (s, e) in episodes
+        if s >= search_floor - 60 and s < morning_0800 and e >= morning_0400
+    ]
+    auto_end_ep: int | None = None
+    if morning_candidates:
+        last_s, last_e = morning_candidates[-1]
+        has_awake_after = any(
+            r.get("state") == "awake" and int(r["start_epoch"]) >= last_e - 60
+            for r in runs
+        )
+        still_sleeping_now = (not has_awake_after) and (abs(now_epoch - last_e) <= 300)
+        if not still_sleeping_now:
+            auto_end_ep = last_e
+
+    custom_end_ep = (
+        int(custom_boundary["end_epoch"])
+        if custom_boundary and custom_boundary.get("end_epoch") is not None
+        else None
+    )
+    end_is_manual = custom_end_ep is not None
+    resolved_end_ep = custom_end_ep if end_is_manual else auto_end_ep
+
+    # Guard against inverted manual/auto combination
+    if resolved_start_ep is not None and resolved_end_ep is not None and resolved_end_ep <= resolved_start_ep:
+        if start_is_manual and not end_is_manual:
+            resolved_end_ep = None
+        elif end_is_manual and not start_is_manual:
+            resolved_start_ep = None
+
+    return {
+        "night_date": night_date.isoformat(),
+        "start_epoch": resolved_start_ep,
+        "end_epoch": resolved_end_ep,
+        "start": datetime.fromtimestamp(resolved_start_ep).strftime("%Y-%m-%dT%H:%M:%S")
+        if resolved_start_ep is not None
+        else None,
+        "end": datetime.fromtimestamp(resolved_end_ep).strftime("%Y-%m-%dT%H:%M:%S")
+        if resolved_end_ep is not None
+        else None,
+        "start_is_manual": start_is_manual,
+        "end_is_manual": end_is_manual,
+        "auto_start": datetime.fromtimestamp(auto_start_ep).strftime("%Y-%m-%dT%H:%M:%S")
+        if auto_start_ep is not None
+        else None,
+        "auto_end": datetime.fromtimestamp(auto_end_ep).strftime("%Y-%m-%dT%H:%M:%S")
+        if auto_end_ep is not None
+        else None,
+    }
+
+
+def _split_and_classify_awake_runs(
+    runs: list[dict[str, Any]],
+    night_intervals: list[tuple[int, int]],
+    fallback_fixed: bool = False,
+) -> list[dict[str, Any]]:
+    """Split awake runs at night-boundary timestamps and tag wake_period ('night' vs 'day')."""
+    split_points: set[int] = set()
+    for n_start, n_end in night_intervals:
+        split_points.add(n_start)
+        split_points.add(n_end)
+
+    result: list[dict[str, Any]] = []
+    for run in runs:
+        if run.get("state") != "awake":
+            result.append(run)
+            continue
+
+        cur_start = int(run["start_epoch"])
+        run_end = int(run["end_epoch"])
+        run_readings = run.get("readings", [])
+        if run_end <= cur_start:
+            continue
+
+        boundaries: list[int] = [p for p in split_points if cur_start < p < run_end]
+        if fallback_fixed and not night_intervals:
+            start_dt = datetime.fromtimestamp(cur_start)
+            end_dt = datetime.fromtimestamp(run_end)
+            d = start_dt.date()
+            end_d = end_dt.date()
+            while d <= end_d:
+                for hour in (NIGHT_WAKE_END_HOUR, NIGHT_WAKE_START_HOUR):
+                    b_ep = int(datetime(d.year, d.month, d.day, hour, 0, 0).timestamp())
+                    if cur_start < b_ep < run_end:
+                        boundaries.append(b_ep)
+                d += timedelta(days=1)
+
+        boundaries = sorted(set(boundaries))
+        points = [cur_start, *boundaries, run_end]
+        for p_start, p_end in zip(points, points[1:]):
+            if p_end <= p_start:
+                continue
+            mid_ep = (p_start + p_end) // 2
+            if night_intervals:
+                is_night = any(n_s <= mid_ep < n_e for (n_s, n_e) in night_intervals)
+                period: Literal["night", "day"] = "night" if is_night else "day"
+            elif fallback_fixed:
+                period = _wake_period_for_epoch(mid_ep)
+            else:
+                period = "day"
+
+            piece = dict(run)
+            piece["start_epoch"] = p_start
+            piece["end_epoch"] = p_end
+            piece["wake_period"] = period
+            piece["readings"] = [
+                r for r in run_readings if p_start <= int(r["epoch"]) < p_end
+            ]
+            result.append(piece)
+
+    return result
+
+
 def _apply_smart_wake_filter(
     runs: list[dict[str, Any]],
     hr_baseline: float | None,
@@ -178,7 +396,7 @@ def _apply_smart_wake_filter(
     wake_min_duration_min: int,
     wake_sensitivity: str,
 ) -> list[dict[str, Any]]:
-    """Reclassify brief or low-arousal false-wake segments as light sleep and merge."""
+    """Reclassify brief or low-arousal false-wake segments (with sock worn) as light sleep and merge."""
     if not runs:
         return []
     min_dur, hr_delta = _sensitivity_thresholds(wake_min_duration_min, wake_sensitivity)
@@ -188,7 +406,7 @@ def _apply_smart_wake_filter(
     for run in runs:
         item = dict(run)
         item["readings"] = list(run.get("readings", []))
-        if item["state"] == "awake":
+        if item["state"] == "awake" and item.get("sock_worn", True):
             dur_min = (item["end_epoch"] - item["start_epoch"]) / 60.0
             hrs = [
                 int(r["heart_rate"])
@@ -279,6 +497,8 @@ def _apply_wake_overrides(
             mid["start_epoch"] = clip_start
             mid["end_epoch"] = clip_end
             mid["state"] = target
+            if target == "light":
+                mid["note"] = ""
             mid["readings"] = [
                 r for r in run_readings if clip_start <= int(r["epoch"]) < clip_end
             ]
@@ -367,25 +587,34 @@ def _overlay_manual_naps(
     return current_runs
 
 
-def _build_segments(
+def _build_segments_with_boundaries(
     readings: list[dict[str, Any]],
     window_start_epoch: int,
     window_end_epoch: int,
     wake_movement_threshold: int,
     now_epoch: int,
+    mode: WindowMode = "night",
+    target_date: date | None = None,
     wake_min_duration_min: int = 5,
     wake_sensitivity: str = "balanced",
     wake_overrides: list[dict[str, Any]] | None = None,
     manual_naps: list[dict[str, Any]] | None = None,
-) -> list[dict[str, Any]]:
-    """Group readings into contiguous smoothed sleep segments, marking >5 min gaps offline."""
+    custom_boundaries: dict[str, dict[str, Any]] | None = None,
+) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    """Group readings into smoothed segments and resolve dynamic night sleep boundaries."""
     # Step 1: Build raw runs with gap detection (> 5 min -> offline)
     raw_runs: list[dict[str, Any]] = []
 
     def append_or_extend(state: str, start_ep: int, end_ep: int, items: list[dict[str, Any]]) -> None:
         if end_ep <= start_ep:
             return
-        if raw_runs and raw_runs[-1]["state"] == state and raw_runs[-1]["end_epoch"] == start_ep:
+        sock_worn = state != "offline"
+        if (
+            raw_runs
+            and raw_runs[-1]["state"] == state
+            and bool(raw_runs[-1].get("sock_worn", True)) == sock_worn
+            and raw_runs[-1]["end_epoch"] == start_ep
+        ):
             raw_runs[-1]["end_epoch"] = end_ep
             raw_runs[-1]["readings"].extend(items)
         else:
@@ -398,6 +627,7 @@ def _build_segments(
                     "is_manual": False,
                     "manual_nap_id": None,
                     "note": "",
+                    "sock_worn": sock_worn,
                 }
             )
 
@@ -443,6 +673,8 @@ def _build_segments(
                 and (smoothed[i]["end_epoch"] - smoothed[i]["start_epoch"]) < MIN_BLIP_DURATION_SEC
                 and new_runs
                 and new_runs[-1]["state"] == smoothed[i + 1]["state"]
+                and bool(new_runs[-1].get("sock_worn", True))
+                == bool(smoothed[i + 1].get("sock_worn", True))
             ):
                 # Merge prev + blip + next
                 prev = new_runs[-1]
@@ -456,6 +688,8 @@ def _build_segments(
                 if (
                     new_runs
                     and new_runs[-1]["state"] == smoothed[i]["state"]
+                    and bool(new_runs[-1].get("sock_worn", True))
+                    == bool(smoothed[i].get("sock_worn", True))
                     and new_runs[-1]["end_epoch"] == smoothed[i]["start_epoch"]
                 ):
                     new_runs[-1]["end_epoch"] = smoothed[i]["end_epoch"]
@@ -465,7 +699,7 @@ def _build_segments(
                 i += 1
         smoothed = new_runs
 
-    # Step 3: Smart Wake Filter (HR baseline + duration + movement)
+    # Step 3: Smart Wake Filter (HR baseline + duration + movement) on sock-worn awake runs
     hr_baseline = float(statistics.median(sleep_hrs)) if sleep_hrs else None
     smoothed = _apply_smart_wake_filter(
         runs=smoothed,
@@ -475,11 +709,14 @@ def _build_segments(
         wake_sensitivity=wake_sensitivity,
     )
 
-    # Step 4: User Wake Overrides
+    # Step 4: Convert remaining offline (sock not worn) runs into awake runs with sock_worn=False
+    smoothed = _convert_offline_to_no_sock_awake(smoothed)
+
+    # Step 5: User Wake Overrides
     if wake_overrides:
         smoothed = _apply_wake_overrides(smoothed, wake_overrides)
 
-    # Step 5: Manual Naps overlay
+    # Step 6: Manual Naps overlay
     if manual_naps:
         smoothed = _overlay_manual_naps(
             runs=smoothed,
@@ -489,12 +726,173 @@ def _build_segments(
             now_epoch=now_epoch,
         )
 
-    if not smoothed:
-        return []
+    ref_date = target_date or datetime.fromtimestamp(window_start_epoch).date()
+    cb_map = custom_boundaries or {}
 
-    # Step 6: Materialize final segment dicts
+    if not smoothed:
+        empty_boundary: dict[str, Any] = {
+            "night_date": ref_date.isoformat(),
+            "start": None,
+            "end": None,
+            "start_is_manual": False,
+            "end_is_manual": False,
+            "auto_start": None,
+            "auto_end": None,
+            "start_offset_min": None,
+            "end_offset_min": None,
+            "start_candidates": [],
+            "end_candidates": [],
+        }
+        return [], empty_boundary
+
+    # Step 7: Detect / apply dynamic night sleep boundaries & classify awake runs
+    episodes = _merge_sleep_episodes_from_runs(smoothed)
+    has_any_sleep = len(episodes) > 0
+    night_intervals: list[tuple[int, int]] = []
+
+    if mode == "night":
+        nb = _detect_night_sleep_boundaries(
+            runs=smoothed,
+            night_date=ref_date,
+            now_epoch=now_epoch,
+            custom_boundary=cb_map.get(ref_date.isoformat()),
+        )
+        if nb["start_epoch"] is not None:
+            n_end = nb["end_epoch"] if nb["end_epoch"] is not None else window_end_epoch
+            if n_end > nb["start_epoch"]:
+                night_intervals.append((int(nb["start_epoch"]), int(n_end)))
+
+        start_candidates = [
+            {
+                "iso": datetime.fromtimestamp(s).strftime("%Y-%m-%dT%H:%M:%S"),
+                "label": datetime.fromtimestamp(s).strftime("%H:%M"),
+                "duration_min": round((e - s) / 60.0, 1),
+            }
+            for (s, e) in episodes
+            if (e - s) >= 60
+        ]
+        # Candidate morning wake-ups: start of awake runs after night start (or >= 04:00)
+        end_candidates: list[dict[str, Any]] = []
+        seen_end_iso: set[str] = set()
+        for r in smoothed:
+            if r.get("state") != "awake":
+                continue
+            r_s = int(r["start_epoch"])
+            r_e = int(r["end_epoch"])
+            if (r_e - r_s) < 60:
+                continue
+            if nb["start_epoch"] is not None and r_s <= int(nb["start_epoch"]):
+                continue
+            iso = datetime.fromtimestamp(r_s).strftime("%Y-%m-%dT%H:%M:%S")
+            if iso not in seen_end_iso:
+                seen_end_iso.add(iso)
+                end_candidates.append(
+                    {
+                        "iso": iso,
+                        "label": datetime.fromtimestamp(r_s).strftime("%H:%M"),
+                        "duration_min": round((r_e - r_s) / 60.0, 1),
+                    }
+                )
+
+        night_boundary_info: dict[str, Any] = {
+            "night_date": nb["night_date"],
+            "start": nb["start"],
+            "end": nb["end"],
+            "start_is_manual": nb["start_is_manual"],
+            "end_is_manual": nb["end_is_manual"],
+            "auto_start": nb["auto_start"],
+            "auto_end": nb["auto_end"],
+            "start_offset_min": round((nb["start_epoch"] - window_start_epoch) / 60.0, 2)
+            if nb["start_epoch"] is not None
+            else None,
+            "end_offset_min": round((nb["end_epoch"] - window_start_epoch) / 60.0, 2)
+            if nb["end_epoch"] is not None
+            else None,
+            "start_candidates": start_candidates,
+            "end_candidates": end_candidates,
+        }
+    else:
+        prev_date = ref_date - timedelta(days=1)
+        prev_nb = _detect_night_sleep_boundaries(
+            runs=smoothed,
+            night_date=prev_date,
+            now_epoch=now_epoch,
+            custom_boundary=cb_map.get(prev_date.isoformat()),
+        )
+        tonight_nb = _detect_night_sleep_boundaries(
+            runs=smoothed,
+            night_date=ref_date,
+            now_epoch=now_epoch,
+            custom_boundary=cb_map.get(ref_date.isoformat()),
+        )
+        if prev_nb["end_epoch"] is not None and int(prev_nb["end_epoch"]) > window_start_epoch:
+            night_intervals.append((window_start_epoch, min(window_end_epoch, int(prev_nb["end_epoch"]))))
+        if tonight_nb["start_epoch"] is not None and int(tonight_nb["start_epoch"]) < window_end_epoch:
+            night_intervals.append((max(window_start_epoch, int(tonight_nb["start_epoch"])), window_end_epoch))
+
+        day_1600 = int(datetime(ref_date.year, ref_date.month, ref_date.day, 16, 0, 0).timestamp())
+        day_0400 = int(datetime(ref_date.year, ref_date.month, ref_date.day, 4, 0, 0).timestamp())
+        day_1200 = int(datetime(ref_date.year, ref_date.month, ref_date.day, 12, 0, 0).timestamp())
+
+        start_candidates = [
+            {
+                "iso": datetime.fromtimestamp(s).strftime("%Y-%m-%dT%H:%M:%S"),
+                "label": datetime.fromtimestamp(s).strftime("%H:%M"),
+                "duration_min": round((e - s) / 60.0, 1),
+            }
+            for (s, e) in episodes
+            if s >= day_1600 and (e - s) >= 60
+        ]
+        end_candidates = []
+        seen_end_iso = set()
+        for r in smoothed:
+            if r.get("state") != "awake":
+                continue
+            r_s = int(r["start_epoch"])
+            r_e = int(r["end_epoch"])
+            if day_0400 <= r_s <= day_1200 and (r_e - r_s) >= 60:
+                iso = datetime.fromtimestamp(r_s).strftime("%Y-%m-%dT%H:%M:%S")
+                if iso not in seen_end_iso:
+                    seen_end_iso.add(iso)
+                    end_candidates.append(
+                        {
+                            "iso": iso,
+                            "label": datetime.fromtimestamp(r_s).strftime("%H:%M"),
+                            "duration_min": round((r_e - r_s) / 60.0, 1),
+                        }
+                    )
+
+        night_boundary_info = {
+            "night_date": ref_date.isoformat(),
+            "morning_night_date": prev_date.isoformat(),
+            "evening_night_date": ref_date.isoformat(),
+            "start": tonight_nb["start"],
+            "end": prev_nb["end"],
+            "start_is_manual": tonight_nb["start_is_manual"],
+            "end_is_manual": prev_nb["end_is_manual"],
+            "auto_start": tonight_nb["auto_start"],
+            "auto_end": prev_nb["auto_end"],
+            "start_offset_min": round((tonight_nb["start_epoch"] - window_start_epoch) / 60.0, 2)
+            if tonight_nb["start_epoch"] is not None
+            else None,
+            "end_offset_min": round((prev_nb["end_epoch"] - window_start_epoch) / 60.0, 2)
+            if prev_nb["end_epoch"] is not None
+            else None,
+            "start_candidates": start_candidates,
+            "end_candidates": end_candidates,
+        }
+
+    smoothed = _split_and_classify_awake_runs(
+        runs=smoothed,
+        night_intervals=night_intervals,
+        fallback_fixed=not has_any_sleep,
+    )
+
+    # Step 8: Materialize final segment dicts
     segments: list[dict[str, Any]] = []
     for idx, run in enumerate(smoothed, start=1):
+        is_manual = bool(run.get("is_manual", False))
+        sock_worn = bool(run.get("sock_worn", not is_manual))
         segments.append(
             _compute_run_stats(
                 seg_id=idx,
@@ -503,12 +901,14 @@ def _build_segments(
                 end_epoch=run["end_epoch"],
                 readings=run["readings"],
                 window_start_epoch=window_start_epoch,
-                is_manual=bool(run.get("is_manual", False)),
+                is_manual=is_manual,
                 manual_nap_id=run.get("manual_nap_id"),
                 note=str(run.get("note") or ""),
+                sock_worn=sock_worn,
+                wake_period=run.get("wake_period"),
             )
         )
-    return segments
+    return segments, night_boundary_info
 
 
 def _build_timeseries(
@@ -568,8 +968,31 @@ def _compute_summary(
     deep_min = sum(s["duration_min"] for s in segments if s["state"] == "deep")
     light_min = sum(s["duration_min"] for s in segments if s["state"] == "light")
     awake_min = sum(s["duration_min"] for s in segments if s["state"] == "awake")
+    awake_sock_min = sum(
+        s["duration_min"]
+        for s in segments
+        if s["state"] == "awake" and s.get("sock_worn", True)
+    )
+    awake_no_sock_min = sum(
+        s["duration_min"]
+        for s in segments
+        if s["state"] == "awake" and not s.get("sock_worn", True)
+    )
+    night_awake_min = sum(
+        s["duration_min"]
+        for s in segments
+        if s["state"] == "awake" and s.get("wake_period") == "night"
+    )
+    day_awake_min = sum(
+        s["duration_min"]
+        for s in segments
+        if s["state"] == "awake" and s.get("wake_period") == "day"
+    )
     offline_min = sum(s["duration_min"] for s in segments if s["state"] == "offline")
     total_sleep_min = deep_min + light_min
+
+    night_wake_count = sum(1 for w in wake_events if w.get("wake_period") == "night")
+    day_wake_count = sum(1 for w in wake_events if w.get("wake_period") == "day")
 
     # Longest contiguous sleep stretch (deep + light without awake or offline break)
     longest_stretch = 0.0
@@ -590,8 +1013,14 @@ def _compute_summary(
         "deep_sleep_min": round(deep_min, 1),
         "light_sleep_min": round(light_min, 1),
         "awake_min": round(awake_min, 1),
+        "awake_sock_min": round(awake_sock_min, 1),
+        "awake_no_sock_min": round(awake_no_sock_min, 1),
+        "night_awake_min": round(night_awake_min, 1),
+        "day_awake_min": round(day_awake_min, 1),
         "offline_min": round(offline_min, 1),
         "wake_count": len(wake_events),
+        "night_wake_count": night_wake_count,
+        "day_wake_count": day_wake_count,
         "longest_stretch_min": round(longest_stretch, 1),
         "avg_hr": round(sum(valid_hrs) / len(valid_hrs), 1) if valid_hrs else None,
         "avg_spo2": round(sum(valid_spo2s) / len(valid_spo2s), 1) if valid_spo2s else None,
@@ -610,6 +1039,7 @@ def analyze_readings(
     wake_sensitivity: str = "balanced",
     wake_overrides: list[dict[str, Any]] | None = None,
     manual_naps: list[dict[str, Any]] | None = None,
+    custom_boundaries: dict[str, dict[str, Any]] | None = None,
     now: datetime | None = None,
 ) -> dict[str, Any]:
     """Run full sleep-circle analysis on a list of readings for the specified window."""
@@ -624,6 +1054,7 @@ def analyze_readings(
     start_epoch = int(win["window_start_dt"].timestamp())
     end_epoch = int(win["window_end_dt"].timestamp())
     now_epoch = int(current.timestamp())
+    target_date = date.fromisoformat(win["date"])
 
     # Filter readings defensively to [start_epoch, end_epoch]
     scoped = [r for r in readings if start_epoch <= int(r["epoch"]) <= end_epoch]
@@ -640,16 +1071,19 @@ def analyze_readings(
         and int(nap["start_epoch"]) <= end_epoch
     ]
 
-    segments = _build_segments(
+    segments, night_boundary = _build_segments_with_boundaries(
         readings=scoped,
         window_start_epoch=start_epoch,
         window_end_epoch=end_epoch,
         wake_movement_threshold=wake_movement_threshold,
         now_epoch=now_epoch,
+        mode=mode,
+        target_date=target_date,
         wake_min_duration_min=wake_min_duration_min,
         wake_sensitivity=wake_sensitivity,
         wake_overrides=scoped_overrides,
         manual_naps=scoped_naps,
+        custom_boundaries=custom_boundaries,
     )
 
     wake_events = [
@@ -658,6 +1092,9 @@ def analyze_readings(
             "start": seg["start"],
             "end": seg["end"],
             "duration_min": seg["duration_min"],
+            "sock_worn": seg["sock_worn"],
+            "wake_period": seg["wake_period"],
+            "note": seg["note"],
             "avg_hr": seg["avg_hr"],
             "min_spo2": seg["min_spo2"],
             "max_movement": seg["max_movement"],
@@ -725,6 +1162,7 @@ def analyze_readings(
         "night_start_hour": win["night_start_hour"],
         "night_end_hour": win["night_end_hour"],
         "now_offset_min": win["now_offset_min"],
+        "night_boundary": night_boundary,
         "segments": segments,
         "wake_events": wake_events,
         "ignored_wakes": ignored_wakes,
@@ -745,7 +1183,7 @@ async def get_window_analysis(
     wake_sensitivity: str = "balanced",
     now: datetime | None = None,
 ) -> dict[str, Any]:
-    """Fetch readings, wake overrides, and manual naps for the requested window and analyze them."""
+    """Fetch readings, overrides, naps, and custom night boundaries and analyze them."""
     current = now or datetime.now()
     win = resolve_window(
         mode=mode,
@@ -756,10 +1194,17 @@ async def get_window_analysis(
     )
     start_epoch = int(win["window_start_dt"].timestamp())
     end_epoch = int(win["window_end_dt"].timestamp())
+    target_date = date.fromisoformat(win["date"])
+    boundary_dates = (
+        [target_date.isoformat()]
+        if mode == "night"
+        else [(target_date - timedelta(days=1)).isoformat(), target_date.isoformat()]
+    )
 
     readings = await get_readings_in_range(db_path, start_epoch, end_epoch)
     wake_overrides = await list_wake_overrides(db_path, start_epoch, end_epoch)
     manual_naps = await list_manual_naps(db_path, start_epoch, end_epoch)
+    custom_boundaries = await get_night_boundaries_for_dates(db_path, boundary_dates)
     return analyze_readings(
         readings=readings,
         mode=mode,
@@ -771,6 +1216,7 @@ async def get_window_analysis(
         wake_sensitivity=wake_sensitivity,
         wake_overrides=wake_overrides,
         manual_naps=manual_naps,
+        custom_boundaries=custom_boundaries,
         now=current,
     )
 

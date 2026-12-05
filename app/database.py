@@ -69,6 +69,15 @@ CREATE TABLE IF NOT EXISTS wake_overrides (
 );
 
 CREATE INDEX IF NOT EXISTS idx_wake_overrides_start_epoch ON wake_overrides(start_epoch);
+
+CREATE TABLE IF NOT EXISTS night_boundaries (
+    night_date TEXT PRIMARY KEY,
+    start_iso TEXT,
+    start_epoch INTEGER,
+    end_iso TEXT,
+    end_epoch INTEGER,
+    updated_at TEXT NOT NULL
+);
 """
 
 
@@ -527,6 +536,115 @@ async def delete_wake_override(db_path: Path | str, override_id: int) -> bool:
     """Delete a wake override by id. Returns True if a row was deleted."""
     async with get_connection(db_path) as conn:
         cursor = await conn.execute("DELETE FROM wake_overrides WHERE id = ?", (int(override_id),))
+        await conn.commit()
+        return (cursor.rowcount or 0) > 0
+
+
+async def get_night_boundary(
+    db_path: Path | str, night_date: str
+) -> dict[str, Any] | None:
+    """Return custom night sleep boundary row for a night_date (YYYY-MM-DD), or None."""
+    async with get_connection(db_path) as conn:
+        async with conn.execute(
+            "SELECT * FROM night_boundaries WHERE night_date = ?", (night_date,)
+        ) as cursor:
+            row = await cursor.fetchone()
+            return dict(row) if row else None
+
+
+async def get_night_boundaries_for_dates(
+    db_path: Path | str, night_dates: list[str]
+) -> dict[str, dict[str, Any]]:
+    """Return mapping of night_date -> boundary row for the requested ISO dates."""
+    if not night_dates:
+        return {}
+    placeholders = ",".join("?" for _ in night_dates)
+    async with get_connection(db_path) as conn:
+        async with conn.execute(
+            f"SELECT * FROM night_boundaries WHERE night_date IN ({placeholders})",
+            tuple(night_dates),
+        ) as cursor:
+            rows = await cursor.fetchall()
+            return {str(r["night_date"]): dict(r) for r in rows}
+
+
+async def upsert_night_boundary(
+    db_path: Path | str,
+    night_date: str,
+    start_iso: str | None = None,
+    end_iso: str | None = None,
+    set_start: bool = False,
+    set_end: bool = False,
+) -> dict[str, Any]:
+    """Create or update custom night sleep start/end boundaries for a night_date.
+
+    Use set_start=True with start_iso=None to clear the custom start back to automatic.
+    Use set_end=True with end_iso=None to clear the custom end back to automatic.
+    """
+    date.fromisoformat(night_date)  # validate ISO YYYY-MM-DD
+    existing = await get_night_boundary(db_path, night_date)
+
+    res_start_iso = existing["start_iso"] if existing else None
+    res_start_ep = existing["start_epoch"] if existing else None
+    res_end_iso = existing["end_iso"] if existing else None
+    res_end_ep = existing["end_epoch"] if existing else None
+
+    if set_start:
+        if start_iso is None or str(start_iso).strip() == "":
+            res_start_iso, res_start_ep = None, None
+        else:
+            res_start_iso, res_start_ep = _normalize_iso_and_epoch(start_iso)
+
+    if set_end:
+        if end_iso is None or str(end_iso).strip() == "":
+            res_end_iso, res_end_ep = None, None
+        else:
+            res_end_iso, res_end_ep = _normalize_iso_and_epoch(end_iso)
+
+    if res_start_ep is not None and res_end_ep is not None and res_end_ep <= res_start_ep:
+        raise ValueError("Morgen-Aufwachen muss nach dem Start des Nachtschlafes liegen.")
+
+    updated_at = datetime.now().strftime("%Y-%m-%dT%H:%M:%S")
+    async with get_connection(db_path) as conn:
+        if res_start_iso is None and res_end_iso is None:
+            await conn.execute(
+                "DELETE FROM night_boundaries WHERE night_date = ?", (night_date,)
+            )
+            await conn.commit()
+            return {
+                "night_date": night_date,
+                "start_iso": None,
+                "start_epoch": None,
+                "end_iso": None,
+                "end_epoch": None,
+                "updated_at": updated_at,
+            }
+        await conn.execute(
+            "INSERT INTO night_boundaries (night_date, start_iso, start_epoch, end_iso, end_epoch, updated_at) "
+            "VALUES (?, ?, ?, ?, ?, ?) "
+            "ON CONFLICT(night_date) DO UPDATE SET "
+            "start_iso = excluded.start_iso, start_epoch = excluded.start_epoch, "
+            "end_iso = excluded.end_iso, end_epoch = excluded.end_epoch, "
+            "updated_at = excluded.updated_at",
+            (night_date, res_start_iso, res_start_ep, res_end_iso, res_end_ep, updated_at),
+        )
+        await conn.commit()
+    return {
+        "night_date": night_date,
+        "start_iso": res_start_iso,
+        "start_epoch": res_start_ep,
+        "end_iso": res_end_iso,
+        "end_epoch": res_end_ep,
+        "updated_at": updated_at,
+    }
+
+
+async def delete_night_boundary(db_path: Path | str, night_date: str) -> bool:
+    """Reset custom night boundaries for a night_date back to automatic."""
+    async with get_connection(db_path) as conn:
+        cursor = await conn.execute(
+            "DELETE FROM night_boundaries WHERE night_date = ?", (night_date,)
+        )
         await conn.commit()
         return (cursor.rowcount or 0) > 0
 

@@ -320,17 +320,19 @@
             </button>
           </div>
 
+          <div id="dayplan-ai-banner" class="dayplan-ai-banner hidden"></div>
+
           <div id="dayplan-timeline" class="dayplan-timeline" role="list">
             <div class="empty-state">Lade Tagesplan…</div>
           </div>
 
           <div class="dayplan-llm-cta">
             <div class="dayplan-llm-text">
-              <strong>KI-Schlafanalyse (kostenlos)</strong>
-              <span>Anonymisierte Daten an Gemini oder Claude übergeben – für genauere Wachfenster &amp; Entwicklungsschübe.</span>
+              <strong>KI-Schlafanalyse &amp; Rückimport (kostenlos)</strong>
+              <span>Anonymisierte Daten an Gemini oder Claude senden und die optimierten Wachfenster direkt wieder importieren.</span>
             </div>
             <button type="button" id="dayplan-llm-btn" class="btn btn-secondary btn-sm">
-              ✨ Exportieren
+              ✨ KI-Analyse
             </button>
           </div>
         </section>
@@ -719,7 +721,7 @@
     </div>
   </div>
 
-  <!-- Anonymized LLM Export Modal (Gemini / Claude, 100% Free) -->
+  <!-- Anonymized LLM Export & Import Modal (Gemini / Claude, 100% Free) -->
   <div id="llm-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="llm-modal-title">
     <div class="modal-dialog modal-dialog-lg">
       <div class="modal-header">
@@ -733,65 +735,105 @@
       </div>
 
       <div class="modal-body">
-        <div class="llm-privacy-badge">
-          <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-            <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z" />
-            <polyline points="9 12 11 14 15 10" />
-          </svg>
-          <span><strong>100 % anonymisiert &amp; kostenlos:</strong> Kein Name, keine E-Mail, kein genaues Geburtsdatum (nur Alter in Monaten/Wochen). Funktioniert direkt im kostenlosen Gemini- oder Claude-Chat ohne API-Key.</span>
+        <div id="llm-tab-switch" class="segmented-control" role="tablist" aria-label="KI-Analyse Modus">
+          <button type="button" class="segmented-btn active" data-llm-tab="export" role="tab" aria-selected="true">
+            📤 Exportieren
+          </button>
+          <button type="button" class="segmented-btn" data-llm-tab="import" role="tab" aria-selected="false">
+            📥 KI-Analyse importieren
+          </button>
         </div>
 
-        <div class="form-section">
-          <label class="form-label">Zeitraum</label>
-          <div id="llm-days-switch" class="segmented-control" role="radiogroup" aria-label="Export-Zeitraum">
-            <button type="button" class="segmented-btn" data-days="7">7 Tage</button>
-            <button type="button" class="segmented-btn active" data-days="14">14 Tage</button>
-            <button type="button" class="segmented-btn" data-days="30">30 Tage</button>
-            <button type="button" class="segmented-btn" data-days="0">Alle</button>
+        <!-- PANEL A: Export -->
+        <div id="llm-panel-export" class="llm-tab-panel">
+          <div class="llm-privacy-badge">
+            <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z" />
+              <polyline points="9 12 11 14 15 10" />
+            </svg>
+            <span><strong>100 % anonymisiert &amp; kostenlos:</strong> Kein Name, keine E-Mail, kein genaues Geburtsdatum (nur Alter in Monaten/Wochen). Der Prompt fordert am Ende automatisch ein Rückimport-JSON an.</span>
+          </div>
+
+          <div class="form-section">
+            <label class="form-label">Zeitraum</label>
+            <div id="llm-days-switch" class="segmented-control" role="radiogroup" aria-label="Export-Zeitraum">
+              <button type="button" class="segmented-btn" data-days="7">7 Tage</button>
+              <button type="button" class="segmented-btn active" data-days="14">14 Tage</button>
+              <button type="button" class="segmented-btn" data-days="30">30 Tage</button>
+              <button type="button" class="segmented-btn" data-days="0">Alle</button>
+            </div>
+          </div>
+
+          <label class="llm-checkbox-row">
+            <input type="checkbox" id="llm-include-notes" checked />
+            <span>Nickerchen-Notizen einschließen (z. B. „Kinderwagen“)</span>
+          </label>
+
+          <div id="llm-stats-bar" class="llm-stats-bar mono">Lade anonymisierten Export…</div>
+
+          <div class="form-section">
+            <label for="llm-preview-text" class="form-label">Vorschau (fertiger Prompt + anonymisierte Daten)</label>
+            <textarea
+              id="llm-preview-text"
+              class="llm-preview-textarea mono"
+              rows="8"
+              readonly
+              aria-label="Vorschau des anonymisierten Prompts"
+            ></textarea>
+          </div>
+
+          <div class="llm-actions-grid">
+            <button type="button" id="llm-copy-btn" class="btn btn-primary btn-full">
+              📋 Prompt kopieren
+            </button>
+            <div class="llm-open-row">
+              <button type="button" id="llm-open-gemini-btn" class="btn btn-secondary">
+                ✨ Kopieren &amp; Gemini öffnen
+              </button>
+              <button type="button" id="llm-open-claude-btn" class="btn btn-secondary">
+                🧠 Kopieren &amp; Claude öffnen
+              </button>
+            </div>
+            <div class="llm-download-row">
+              <button type="button" id="llm-download-txt-btn" class="btn btn-ghost btn-sm">
+                ⬇ Als .txt laden
+              </button>
+              <button type="button" id="llm-download-json-btn" class="btn btn-ghost btn-sm">
+                ⬇ Rohdaten (.json)
+              </button>
+            </div>
           </div>
         </div>
 
-        <label class="llm-checkbox-row">
-          <input type="checkbox" id="llm-include-notes" checked />
-          <span>Nickerchen-Notizen einschließen (z. B. „Kinderwagen“)</span>
-        </label>
+        <!-- PANEL B: Import -->
+        <div id="llm-panel-import" class="llm-tab-panel hidden">
+          <div id="ai-profile-active-card" class="ai-profile-card hidden"></div>
 
-        <div id="llm-stats-bar" class="llm-stats-bar mono">Lade anonymisierten Export…</div>
+          <div class="form-section">
+            <label for="ai-import-input" class="form-label">KI-Antwort oder JSON-Block einfügen</label>
+            <textarea
+              id="ai-import-input"
+              class="llm-preview-textarea mono"
+              rows="7"
+              placeholder='Einfach die komplette Antwort von Gemini/Claude oder den ```json ... ``` Block hier einfügen…'
+              aria-label="KI-Antwort oder JSON-Block einfügen"
+            ></textarea>
+            <span class="form-hint">Fokus bleibt auf den letzten 5 Tagen: Die KI passt nur Werte mit deutlicher Abweichung (≥ 15 Min.) an und schleicht sich über 14 Tage automatisch von max. 40 % auf 0 % aus.</span>
+          </div>
 
-        <div class="form-section">
-          <label for="llm-preview-text" class="form-label">Vorschau (fertiger Prompt + anonymisierte Daten)</label>
-          <textarea
-            id="llm-preview-text"
-            class="llm-preview-textarea mono"
-            rows="9"
-            readonly
-            aria-label="Vorschau des anonymisierten Prompts"
-          ></textarea>
+          <div id="ai-import-preview" class="ai-preview-card hidden"></div>
+
+          <div class="llm-open-row">
+            <button type="button" id="ai-preview-btn" class="btn btn-secondary">
+              🔍 Prüfen &amp; Vorschau
+            </button>
+            <button type="button" id="ai-apply-btn" class="btn btn-primary">
+              ✓ Für Vorhersagen übernehmen
+            </button>
+          </div>
         </div>
 
         <div id="llm-modal-status" class="settings-status hidden" role="status"></div>
-
-        <div class="llm-actions-grid">
-          <button type="button" id="llm-copy-btn" class="btn btn-primary btn-full">
-            📋 Prompt kopieren
-          </button>
-          <div class="llm-open-row">
-            <button type="button" id="llm-open-gemini-btn" class="btn btn-secondary">
-              ✨ Kopieren &amp; Gemini öffnen
-            </button>
-            <button type="button" id="llm-open-claude-btn" class="btn btn-secondary">
-              🧠 Kopieren &amp; Claude öffnen
-            </button>
-          </div>
-          <div class="llm-download-row">
-            <button type="button" id="llm-download-txt-btn" class="btn btn-ghost btn-sm">
-              ⬇ Als .txt laden
-            </button>
-            <button type="button" id="llm-download-json-btn" class="btn btn-ghost btn-sm">
-              ⬇ Rohdaten (.json)
-            </button>
-          </div>
-        </div>
       </div>
     </div>
   </div>

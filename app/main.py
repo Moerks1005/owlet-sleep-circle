@@ -14,14 +14,18 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field, field_validator
 
 from app import __version__
+from app.ai_profile import enrich_ai_profile_meta, parse_ai_profile_input
+from app.cache import invalidate_cache
 from app.config import DB_PATH, STATIC_DIR, VALID_REGIONS, VALID_WAKE_SENSITIVITIES
 from app.database import (
     clear_demo_readings,
     create_manual_nap,
     create_wake_override,
+    delete_ai_profile,
     delete_manual_nap,
     delete_night_boundary,
     delete_wake_override,
+    get_ai_profile,
     get_latest_reading,
     get_night_boundary,
     get_settings,
@@ -29,6 +33,7 @@ from app.database import (
     init_db,
     list_manual_naps,
     list_wake_overrides,
+    save_ai_profile,
     save_settings,
     seed_demo_data,
     update_manual_nap,
@@ -113,6 +118,10 @@ class WakeOverrideCreateRequest(BaseModel):
 class NightBoundaryUpdateRequest(BaseModel):
     start: str | None = None
     end: str | None = None
+
+
+class AiProfileImportRequest(BaseModel):
+    raw_text: str = Field(..., min_length=2)
 
 
 def _format_nap(row: dict[str, Any]) -> dict[str, Any]:
@@ -371,6 +380,35 @@ def create_app(db_path: Path | str | None = None) -> FastAPI:
             include_notes=include_notes,
         )
 
+    @application.get("/api/ai-profile")
+    async def api_get_ai_profile() -> dict[str, Any]:
+        profile = await get_ai_profile(resolved_db)
+        return enrich_ai_profile_meta(profile)
+
+    @application.post("/api/ai-profile/preview")
+    async def api_preview_ai_profile(payload: AiProfileImportRequest) -> dict[str, Any]:
+        try:
+            parsed = parse_ai_profile_input(payload.raw_text)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return {"valid": True, "profile": parsed}
+
+    @application.post("/api/ai-profile")
+    async def api_import_ai_profile(payload: AiProfileImportRequest) -> dict[str, Any]:
+        try:
+            parsed = parse_ai_profile_input(payload.raw_text)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        saved = await save_ai_profile(resolved_db, parsed)
+        invalidate_cache(resolved_db)
+        return enrich_ai_profile_meta(saved)
+
+    @application.delete("/api/ai-profile")
+    async def api_delete_ai_profile() -> dict[str, Any]:
+        deleted = await delete_ai_profile(resolved_db)
+        invalidate_cache(resolved_db)
+        return {"status": "ok", "deleted": deleted}
+
     @application.get("/api/naps")
     async def api_list_naps(
         date_param: str | None = Query(default=None, alias="date"),
@@ -404,6 +442,7 @@ def create_app(db_path: Path | str | None = None) -> FastAPI:
             )
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
+        invalidate_cache(resolved_db)
         return _format_nap(row)
 
     @application.put("/api/naps/{nap_id}")
@@ -420,6 +459,7 @@ def create_app(db_path: Path | str | None = None) -> FastAPI:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         if row is None:
             raise HTTPException(status_code=404, detail="Nickerchen nicht gefunden.")
+        invalidate_cache(resolved_db)
         return _format_nap(row)
 
     @application.delete("/api/naps/{nap_id}")
@@ -427,6 +467,7 @@ def create_app(db_path: Path | str | None = None) -> FastAPI:
         deleted = await delete_manual_nap(resolved_db, nap_id=nap_id)
         if not deleted:
             raise HTTPException(status_code=404, detail="Nickerchen nicht gefunden.")
+        invalidate_cache(resolved_db)
         return {"status": "ok", "deleted_id": nap_id}
 
     @application.get("/api/wake-overrides")
@@ -467,6 +508,7 @@ def create_app(db_path: Path | str | None = None) -> FastAPI:
             )
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
+        invalidate_cache(resolved_db)
         return _format_wake_override(row)
 
     @application.delete("/api/wake-overrides/{override_id}")
@@ -474,6 +516,7 @@ def create_app(db_path: Path | str | None = None) -> FastAPI:
         deleted = await delete_wake_override(resolved_db, override_id=override_id)
         if not deleted:
             raise HTTPException(status_code=404, detail="Eintrag nicht gefunden.")
+        invalidate_cache(resolved_db)
         return {"status": "ok", "deleted_id": override_id}
 
     @application.get("/api/night-boundaries/{night_date}")
@@ -508,6 +551,7 @@ def create_app(db_path: Path | str | None = None) -> FastAPI:
             )
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
+        invalidate_cache(resolved_db)
         return {
             "night_date": row["night_date"],
             "start": row["start_iso"],
@@ -524,6 +568,7 @@ def create_app(db_path: Path | str | None = None) -> FastAPI:
                 detail="Ungültiges Datumsformat. Erwartet: YYYY-MM-DD.",
             ) from exc
         await delete_night_boundary(resolved_db, night_date)
+        invalidate_cache(resolved_db)
         return {"status": "ok", "night_date": night_date}
 
     @application.get("/api/settings")
@@ -547,6 +592,7 @@ def create_app(db_path: Path | str | None = None) -> FastAPI:
             updates[key] = value
 
         saved = await save_settings(resolved_db, updates)
+        invalidate_cache(resolved_db)
 
         connection_test: dict[str, Any] | None = None
         if saved.get("demo_mode") is False:
@@ -567,6 +613,7 @@ def create_app(db_path: Path | str | None = None) -> FastAPI:
     async def api_demo_reset() -> dict[str, Any]:
         await save_settings(resolved_db, {"demo_cleared": False})
         seeded = await seed_demo_data(resolved_db, force=True)
+        invalidate_cache(resolved_db)
         await collector.restart()
         return {
             "status": "ok",
@@ -577,6 +624,7 @@ def create_app(db_path: Path | str | None = None) -> FastAPI:
     async def api_demo_clear() -> dict[str, Any]:
         deleted = await clear_demo_readings(resolved_db)
         await save_settings(resolved_db, {"demo_cleared": True})
+        invalidate_cache(resolved_db)
         await collector.restart()
         return {
             "status": "ok",

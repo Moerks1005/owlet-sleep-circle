@@ -673,5 +673,259 @@ def test_night_boundary_api_custom_override_and_reset(client: TestClient) -> Non
     assert after["night_boundary"]["end_is_manual"] is False
 
 
+# ── v0.3.2 Tests: Dynamic 10-Min Rule, AI Profile Import & Caching ───────────
+
+
+def test_dynamic_nap_10min_awake_rule_and_overdue_anchoring(tmp_path: Path) -> None:
+    import asyncio
+    from app.database import create_manual_nap, init_db, insert_readings_bulk, save_settings
+    from app.prediction import get_day_predictions
+
+    db_path = tmp_path / "dyn_pred.db"
+    target = date(2026, 6, 20)
+
+    def make_readings(start_dt: datetime, end_dt: datetime, state: str) -> list[dict]:
+        rows = []
+        t = start_dt
+        while t < end_dt:
+            is_off = state == "offline"
+            rows.append(
+                {
+                    "timestamp": t.strftime("%Y-%m-%dT%H:%M:%S"),
+                    "epoch": int(t.timestamp()),
+                    "heart_rate": None if is_off else (148 if state == "awake" else 118),
+                    "oxygen": None if is_off else 98,
+                    "movement": 0 if is_off else (30 if state == "awake" else 2),
+                    "sleep_state": state,
+                    "sock_disconnected": 1 if is_off else 0,
+                    "is_demo": 0,
+                }
+            )
+            t += timedelta(minutes=1)
+        return rows
+
+    async def scenario() -> None:
+        await init_db(db_path)
+        # 6-month-old baseline: wake_windows [120, 135, 150, 165], nap dur 60
+        await save_settings(db_path, {"baby_birthdate": "2025-12-20", "demo_mode": False})
+
+        # Morning sleep ending at 07:00 -> morning_wake = 07:00
+        # 1st predicted nap should be 07:00 + 120m = 09:00
+        rows = make_readings(datetime(2026, 6, 20, 4, 0), datetime(2026, 6, 20, 7, 0), "deep")
+        rows += make_readings(datetime(2026, 6, 20, 7, 0), datetime(2026, 6, 20, 9, 20), "offline")
+        await insert_readings_bulk(db_path, rows)
+
+        # At 09:20, baby is still awake -> 1st nap at 09:00 MUST stay anchored at 09:00 with is_overdue=True
+        pred_overdue = await get_day_predictions(
+            db_path, date_str=target.isoformat(), now=datetime(2026, 6, 20, 9, 20)
+        )
+        assert pred_overdue["completed_naps"] == []
+        assert pred_overdue["predicted_naps"][0]["start"] == "2026-06-20T09:00:00"
+        assert pred_overdue["predicted_naps"][0]["is_overdue"] is True
+        assert pred_overdue["predicted_naps"][0]["overdue_min"] == 20.0
+
+        # Baby sleeps with sock 09:30-09:50, wakes 5 min (09:50-09:55), sleeps again 09:55-10:30
+        # -> brief 5 min wake (<10 min) must merge into ONE single nap (09:30-10:30)!
+        nap_rows = (
+            make_readings(datetime(2026, 6, 20, 9, 30), datetime(2026, 6, 20, 9, 50), "light")
+            + make_readings(datetime(2026, 6, 20, 9, 50), datetime(2026, 6, 20, 9, 55), "awake")
+            + make_readings(datetime(2026, 6, 20, 9, 55), datetime(2026, 6, 20, 10, 30), "deep")
+            + make_readings(datetime(2026, 6, 20, 10, 30), datetime(2026, 6, 20, 10, 45), "offline")
+        )
+        await insert_readings_bulk(db_path, nap_rows)
+
+        # At 10:35 (only 5 min awake after 10:30): nap NOT yet confirmed -> forecast stays unchanged
+        pred_unconfirmed = await get_day_predictions(
+            db_path, date_str=target.isoformat(), now=datetime(2026, 6, 20, 10, 35)
+        )
+        assert len(pred_unconfirmed["completed_naps"]) == 0
+        assert pred_unconfirmed["pending_sock_nap"] is not None
+        assert pred_unconfirmed["predicted_naps"][0]["start"] == "2026-06-20T09:00:00"
+
+        # At 10:41 (11 min awake >= 10 min): nap IS confirmed as 1 merged nap (09:30-10:30)
+        # Next nap dynamically recalculated: 10:30 + 135m = 12:45!
+        pred_confirmed = await get_day_predictions(
+            db_path, date_str=target.isoformat(), now=datetime(2026, 6, 20, 10, 41)
+        )
+        assert len(pred_confirmed["completed_naps"]) == 1
+        assert pred_confirmed["completed_naps"][0]["start"] == "2026-06-20T09:30:00"
+        assert pred_confirmed["completed_naps"][0]["end"] == "2026-06-20T10:30:00"
+        assert pred_confirmed["pending_sock_nap"] is None
+        assert pred_confirmed["predicted_naps"][0]["start"] == "2026-06-20T12:45:00"
+        assert pred_confirmed["predicted_naps"][0]["is_overdue"] is False
+
+        # Manual nap ending at 13:40 recalculates IMMEDIATELY at 13:41 (no 10-min wait!)
+        await create_manual_nap(
+            db_path,
+            start_iso="2026-06-20T12:50:00",
+            end_iso="2026-06-20T13:40:00",
+            note="Kinderwagen",
+        )
+        pred_manual = await get_day_predictions(
+            db_path, date_str=target.isoformat(), now=datetime(2026, 6, 20, 13, 41)
+        )
+        assert len(pred_manual["completed_naps"]) == 2
+        # 3rd nap = 13:40 + 150m = 16:10
+        assert pred_manual["predicted_naps"][0]["start"] == "2026-06-20T16:10:00"
+
+    asyncio.run(scenario())
+
+
+def test_ai_profile_export_prompt_import_and_prediction_blending(client: TestClient) -> None:
+    # 1. Export prompt must include the re-import JSON schema instructions
+    exp = client.get("/api/export/llm", params={"days": 7}).json()
+    assert "owlet-schlafkreis-ai-profile-v1" in exp["prompt_markdown"]
+    assert "wake_windows_min" in exp["prompt_markdown"]
+    assert "nap_durations_min" in exp["prompt_markdown"]
+
+    # 2. Preview extracts JSON even from a full Gemini/Claude prose response
+    llm_reply = """
+    Hier ist meine Analyse eurer letzten 14 Tage:
+    Euer Baby schläft sehr stabil. Ich empfehle 2 Nickerchen pro Tag.
+
+    ```json
+    {
+      "schema": "owlet-schlafkreis-ai-profile-v1",
+      "generated_date": "2026-06-20",
+      "nap_count": 2,
+      "wake_windows_min": [150, 180, 210],
+      "nap_durations_min": [45, 95],
+      "bedtime_earliest": "18:45",
+      "bedtime_latest": "20:00",
+      "summary": "Zwei klare Nickerchen mit längerem Mittagsschlaf.",
+      "tips": ["Abendroutine 20 Min. vor Bettzeit starten", "Morgens direkt Tageslicht"]
+    }
+    ```
+    Viel Erfolg!
+    """
+    prev_resp = client.post("/api/ai-profile/preview", json={"raw_text": llm_reply})
+    assert prev_resp.status_code == 200
+    prev = prev_resp.json()
+    assert prev["valid"] is True
+    assert prev["profile"]["nap_count"] == 2
+    assert prev["profile"]["wake_windows_min"] == [150, 180, 210]
+    assert prev["profile"]["nap_durations_min"] == [45, 95]
+
+    # 3. Save AI profile via POST /api/ai-profile
+    imp_resp = client.post("/api/ai-profile", json={"raw_text": llm_reply})
+    assert imp_resp.status_code == 200
+    imp = imp_resp.json()
+    assert imp["active"] is True
+    assert imp["is_stale"] is False
+    assert imp["profile"]["bedtime_earliest"] == "18:45"
+
+    # 4. GET /api/ai-profile returns persisted profile
+    got = client.get("/api/ai-profile").json()
+    assert got["active"] is True
+    assert got["profile"]["summary"] == "Zwei klare Nickerchen mit längerem Mittagsschlaf."
+
+    # 5. Predictions now use AI profile (ai_hybrid or ai_profile) with significant deviations
+    pred = client.get("/api/predictions").json()
+    assert pred["source"] in {"ai_profile", "ai_hybrid"}
+    assert pred["ai_profile"]["active"] is True
+    assert pred["ai_profile"]["effective_weight_pct"] == 40
+    assert pred["ai_applied_adjustments"] > 0
+
+    # 6. Delete AI profile reverts source back to hybrid / age_baseline
+    del_resp = client.delete("/api/ai-profile")
+    assert del_resp.status_code == 200
+    assert client.get("/api/ai-profile").json()["active"] is False
+    pred_after = client.get("/api/predictions").json()
+    assert pred_after["source"] in {"hybrid", "age_baseline"}
+
+
+def test_ai_profile_threshold_and_automatic_14day_fadeout(tmp_path: Path) -> None:
+    import asyncio
+    from app.ai_profile import enrich_ai_profile_meta
+    from app.database import init_db, save_ai_profile, save_settings
+    from app.prediction import get_day_predictions
+
+    # 1. Verify linear decay metadata: Day 0 = 40%, Day 7 = 20%, Day 14 = 0% (faded out)
+    old_profile = {
+        "schema": "owlet-schlafkreis-ai-profile-v1",
+        "nap_count": 3,
+        "wake_windows_min": [120, 135, 150, 165],
+        "nap_durations_min": [60, 60, 60],
+        "imported_at": "2026-06-01T10:00:00",
+    }
+    day0 = enrich_ai_profile_meta(old_profile, now=datetime(2026, 6, 1, 12, 0))
+    assert day0["effective_weight_pct"] == 40
+    assert day0["is_faded_out"] is False
+
+    day7 = enrich_ai_profile_meta(old_profile, now=datetime(2026, 6, 8, 12, 0))
+    assert day7["effective_weight_pct"] == 20
+    assert day7["is_faded_out"] is False
+    assert day7["is_stale"] is False
+
+    day14 = enrich_ai_profile_meta(old_profile, now=datetime(2026, 6, 15, 12, 0))
+    assert day14["effective_weight_pct"] == 0
+    assert day14["is_faded_out"] is True
+    assert day14["is_stale"] is True
+
+    # 2. Verify >= 15 min deadband threshold & fade-out in get_day_predictions
+    db_path = tmp_path / "ai_decay.db"
+
+    async def scenario() -> None:
+        await init_db(db_path)
+        # 6-month-old baseline: wake_windows [120, 135, 150, 165], nap dur 60
+        await save_settings(db_path, {"baby_birthdate": "2025-12-01", "demo_mode": False})
+
+        # Small AI deviation (< 15 min on every value): MUST NOT change any value
+        await save_ai_profile(
+            db_path,
+            {
+                "nap_count": 3,
+                "wake_windows_min": [128, 142, 145, 175],  # deltas: +8, +7, -5, +10 (all < 15)
+                "nap_durations_min": [65, 55, 68],         # deltas: +5, -5, +8 (all < 15)
+            },
+            imported_at="2026-06-01T08:00:00",
+        )
+        pred_small = await get_day_predictions(
+            db_path, date_str="2026-06-01", now=datetime(2026, 6, 1, 9, 0)
+        )
+        assert pred_small["ai_applied_adjustments"] == 0
+        assert pred_small["blended_wake_windows_min"] == [120, 135, 150, 165]
+        assert pred_small["blended_nap_durations_min"] == [60, 60, 60]
+        assert pred_small["source"] == "age_baseline"
+
+        # Significant AI deviation (+50 min on 1st wake window, +30 min on 1st nap):
+        await save_ai_profile(
+            db_path,
+            {
+                "nap_count": 3,
+                "wake_windows_min": [170, 135, 150, 165],  # +50 on idx 0; 0 on others
+                "nap_durations_min": [90, 60, 60],         # +30 on idx 0; 0 on others
+            },
+            imported_at="2026-06-01T08:00:00",
+        )
+        # Day 0 (40% AI, 60% local): 120 + 0.4*50 = 140; 60 + 0.4*30 = 72
+        pred_d0 = await get_day_predictions(
+            db_path, date_str="2026-06-01", now=datetime(2026, 6, 1, 9, 0)
+        )
+        assert pred_d0["ai_applied_adjustments"] == 2
+        assert pred_d0["blended_wake_windows_min"] == [140, 135, 150, 165]
+        assert pred_d0["blended_nap_durations_min"] == [72, 60, 60]
+        assert pred_d0["source"] == "ai_profile"
+
+        # Day 7 (20% AI, 80% local): 120 + 0.2*50 = 130; 60 + 0.2*30 = 66
+        pred_d7 = await get_day_predictions(
+            db_path, date_str="2026-06-08", now=datetime(2026, 6, 8, 9, 0)
+        )
+        assert pred_d7["blended_wake_windows_min"] == [130, 135, 150, 165]
+        assert pred_d7["blended_nap_durations_min"] == [66, 60, 60]
+
+        # Day 14 (0% AI, 100% local): completely faded out back to [120, 135, 150, 165]
+        pred_d14 = await get_day_predictions(
+            db_path, date_str="2026-06-15", now=datetime(2026, 6, 15, 9, 0)
+        )
+        assert pred_d14["ai_applied_adjustments"] == 0
+        assert pred_d14["blended_wake_windows_min"] == [120, 135, 150, 165]
+        assert pred_d14["blended_nap_durations_min"] == [60, 60, 60]
+        assert pred_d14["source"] == "age_baseline"
+
+    asyncio.run(scenario())
+
+
+
 
 

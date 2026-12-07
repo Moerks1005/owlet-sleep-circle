@@ -2753,4 +2753,130 @@ button {
   background: rgba(196, 181, 253, 0.22);
 }
 
+/* ==========================================================================
+   v0.3.2 — Dynamic Overdue Naps & AI Profile Import UI
+   ========================================================================== */
+
+.dayplan-countdown.is-overdue {
+  background: var(--warn-bg);
+  color: var(--warn-text);
+  border: 1px solid rgba(245, 158, 11, 0.36);
+}
+
+.dayplan-ai-banner {
+  padding: 10px 12px;
+  border-radius: 12px;
+  background: rgba(86, 180, 200, 0.1);
+  border: 1px solid rgba(86, 180, 200, 0.3);
+  font-size: 0.78rem;
+  color: var(--text-secondary);
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.dayplan-ai-banner.is-stale {
+  background: var(--warn-bg);
+  border-color: rgba(245, 158, 11, 0.38);
+}
+
+.dayplan-ai-banner-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.dayplan-ai-banner-title {
+  font-weight: 700;
+  color: var(--text-primary);
+  font-size: 0.8rem;
+}
+
+.dayplan-ai-banner-stale {
+  font-size: 0.72rem;
+  font-weight: 600;
+  color: var(--warn-text);
+}
+
+.llm-tab-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.ai-profile-card,
+.ai-preview-card {
+  padding: 11px 13px;
+  border-radius: 12px;
+  background: var(--bg-surface-elevated);
+  border: 1px solid var(--border-strong);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  font-size: 0.78rem;
+}
+
+.ai-preview-card {
+  border-color: rgba(79, 209, 197, 0.4);
+  background: rgba(79, 209, 197, 0.07);
+}
+
+.ai-profile-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.ai-profile-title {
+  font-weight: 700;
+  color: var(--text-primary);
+  font-size: 0.82rem;
+}
+
+.ai-profile-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(140px, 1fr));
+  gap: 6px;
+}
+
+.ai-profile-kv {
+  padding: 6px 8px;
+  border-radius: 9px;
+  background: var(--bg-surface);
+  border: 1px solid var(--border-subtle);
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.ai-profile-kv-label {
+  font-size: 0.69rem;
+  color: var(--text-muted);
+}
+
+.ai-profile-kv-val {
+  font-size: 0.78rem;
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+.ai-profile-summary {
+  color: var(--text-secondary);
+  line-height: 1.4;
+}
+
+.ai-profile-tips {
+  margin: 0;
+  padding-left: 16px;
+  color: var(--text-secondary);
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+
 

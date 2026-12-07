@@ -33,13 +33,21 @@
     llmDays: 14,            // selected days for LLM export
     llmIncludeNotes: true,  // whether to include manual nap notes in LLM export
     llmExportData: null,    // cached response from /api/export/llm
+    llmTab: 'export',       // 'export' | 'import'
+    aiProfile: null,        // response from /api/ai-profile
     chartZoom: 'all',       // 'all' | 'selected' | 'recent3h'
     scrubOffsetMin: null,   // active scrubber X position in minutes
     chartBounds: { start: 0, end: 900 },
     liveTimer: null,
     windowTimer: null,
     napTickTimer: null,
-    isLoadingWindow: false
+    isLoadingWindow: false,
+    windowCache: new Map(), // `${mode}:${date}` -> { ts, data }
+    windowAbortCtrl: null,
+    predAbortCtrl: null,
+    daysAbortCtrl: null,
+    dirtyTabs: { phases: false, charts: false },
+    lastLiveState: null
   };
 
   // =========================================================================
@@ -117,6 +125,7 @@
     napTimerBtn: document.getElementById('nap-timer-btn'),
     napTimerLabel: document.getElementById('nap-timer-label'),
     addNapBtn: document.getElementById('add-nap-btn'),
+    dayplanAiBanner: document.getElementById('dayplan-ai-banner'),
     dayplanTimeline: document.getElementById('dayplan-timeline'),
     dayplanLlmBtn: document.getElementById('dayplan-llm-btn'),
 
@@ -198,6 +207,9 @@
 
     llmModal: document.getElementById('llm-modal'),
     closeLlmBtn: document.getElementById('close-llm-btn'),
+    llmTabSwitch: document.getElementById('llm-tab-switch'),
+    llmPanelExport: document.getElementById('llm-panel-export'),
+    llmPanelImport: document.getElementById('llm-panel-import'),
     llmDaysSwitch: document.getElementById('llm-days-switch'),
     llmIncludeNotes: document.getElementById('llm-include-notes'),
     llmStatsBar: document.getElementById('llm-stats-bar'),
@@ -207,7 +219,12 @@
     llmOpenGeminiBtn: document.getElementById('llm-open-gemini-btn'),
     llmOpenClaudeBtn: document.getElementById('llm-open-claude-btn'),
     llmDownloadTxtBtn: document.getElementById('llm-download-txt-btn'),
-    llmDownloadJsonBtn: document.getElementById('llm-download-json-btn')
+    llmDownloadJsonBtn: document.getElementById('llm-download-json-btn'),
+    aiProfileActiveCard: document.getElementById('ai-profile-active-card'),
+    aiImportInput: document.getElementById('ai-import-input'),
+    aiImportPreview: document.getElementById('ai-import-preview'),
+    aiPreviewBtn: document.getElementById('ai-preview-btn'),
+    aiApplyBtn: document.getElementById('ai-apply-btn')
   };
 
   // =========================================================================
@@ -216,6 +233,15 @@
 
   function pad2(n) {
     return String(Math.floor(Math.abs(n))).padStart(2, '0');
+  }
+
+  function escapeHtml(str) {
+    return String(str ?? '')
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;')
+      .replace(/'/g, '&#39;');
   }
 
   function formatDurationMin(totalMinutes) {
@@ -345,12 +371,14 @@
     return `${formatDateIso(dt)}T${pad2(dt.getHours())}:${pad2(dt.getMinutes())}:${pad2(dt.getSeconds())}`;
   }
 
-  function formatCountdown(targetIso) {
+  function formatCountdown(targetIso, allowOverdue = false) {
     if (!targetIso) return '';
     const t = new Date(targetIso).getTime();
     if (Number.isNaN(t)) return '';
     const diffMin = Math.round((t - Date.now()) / 60000);
-    if (diffMin < -5) return '';
+    if (diffMin < -5) {
+      return allowOverdue ? `überfällig (+${Math.abs(diffMin)} Min.)` : '';
+    }
     if (diffMin <= 5) return 'jetzt fällig';
     return `in ${formatDurationMin(diffMin)}`;
   }
@@ -500,6 +528,12 @@
     } else {
       dom.alertBanner.classList.add('hidden');
     }
+
+    // If live sleep state transitioned (e.g. sleep -> awake), refresh predictions gently
+    if (appState.lastLiveState !== null && appState.lastLiveState !== state) {
+      fetchPredictions();
+    }
+    appState.lastLiveState = state;
   }
 
   async function fetchLive() {
@@ -513,8 +547,12 @@
   }
 
   // =========================================================================
-  // Days & Window Data Loading
+  // Days & Window Data Loading (with Client Cache & AbortController)
   // =========================================================================
+
+  function clearClientCaches() {
+    appState.windowCache.clear();
+  }
 
   function updateNightModeButtonLabel(startHour, endHour) {
     const btn = dom.modeSwitch.querySelector('[data-mode="night"] .mode-sub');
@@ -524,12 +562,21 @@
   }
 
   async function fetchDays() {
+    if (appState.daysAbortCtrl) {
+      appState.daysAbortCtrl.abort();
+    }
+    const ctrl = new AbortController();
+    appState.daysAbortCtrl = ctrl;
     try {
-      const days = await apiFetch(`/api/days?mode=${encodeURIComponent(appState.mode)}`);
+      const days = await apiFetch(`/api/days?mode=${encodeURIComponent(appState.mode)}`, {
+        signal: ctrl.signal
+      });
+      if (ctrl.signal.aborted) return;
       appState.days = Array.isArray(days) ? days : [];
       renderDayPicker();
       updateDateNavButtons();
-    } catch (_) {
+    } catch (err) {
+      if (err && err.name === 'AbortError') return;
       appState.days = [];
     }
   }
@@ -619,71 +666,136 @@
     appState.scrubOffsetMin = null;
     updateZoomControlsUI();
     fetchWindow();
-    fetchPredictions();
+    if (appState.mode === 'day24' || !appState.predictions) {
+      fetchPredictions();
+    }
   }
 
-  async function fetchWindow({ preserveSelection = false } = {}) {
-    if (appState.isLoadingWindow) return;
+  function applyWindowData(data, { preserveSelection = false } = {}) {
+    appState.windowData = data;
+    if (!appState.date && data.date) {
+      appState.date = data.date;
+    }
+
+    if (!preserveSelection) {
+      appState.selectedSegId = null;
+      appState.selectedPrediction = null;
+      appState.scrubOffsetMin = null;
+    } else if (appState.selectedSegId != null) {
+      const stillExists = findSegmentById(appState.selectedSegId);
+      if (!stillExists) appState.selectedSegId = null;
+    }
+
+    if (data.mode === 'night' && data.night_start_hour != null && data.night_end_hour != null) {
+      updateNightModeButtonLabel(data.night_start_hour, data.night_end_hour);
+    }
+
+    renderAllWindowViews();
+    updateDateNavButtons();
+    renderDayPicker();
+  }
+
+  async function fetchWindow({ preserveSelection = false, bypassCache = false } = {}) {
+    const requestedMode = appState.mode;
+    const requestedDate = appState.date;
+    const todayIso = formatDateIso(new Date());
+    const cacheKey = requestedDate ? `${requestedMode}:${requestedDate}` : null;
+
+    // Instant render from client cache for historical dates
+    if (!bypassCache && cacheKey && requestedDate < todayIso && appState.windowCache.has(cacheKey)) {
+      const cached = appState.windowCache.get(cacheKey);
+      if (Date.now() - cached.ts < 300000) {
+        if (appState.windowAbortCtrl) {
+          appState.windowAbortCtrl.abort();
+          appState.windowAbortCtrl = null;
+        }
+        applyWindowData(cached.data, { preserveSelection });
+        return;
+      }
+      appState.windowCache.delete(cacheKey);
+    }
+
+    if (appState.windowAbortCtrl) {
+      appState.windowAbortCtrl.abort();
+    }
+    const ctrl = new AbortController();
+    appState.windowAbortCtrl = ctrl;
     appState.isLoadingWindow = true;
 
     try {
-      const params = new URLSearchParams({ mode: appState.mode });
-      if (appState.date) {
-        params.set('date', appState.date);
+      const params = new URLSearchParams({ mode: requestedMode });
+      if (requestedDate) {
+        params.set('date', requestedDate);
       }
-      const data = await apiFetch(`/api/window?${params.toString()}`);
-      appState.windowData = data;
-      if (!appState.date && data.date) {
-        appState.date = data.date;
+      const data = await apiFetch(`/api/window?${params.toString()}`, { signal: ctrl.signal });
+      if (ctrl.signal.aborted) return;
+
+      // Store historical windows in client cache for 0ms repeat navigation
+      if (data && data.date && data.date < todayIso) {
+        const key = `${data.mode || requestedMode}:${data.date}`;
+        if (appState.windowCache.size >= 30) {
+          const oldest = appState.windowCache.keys().next().value;
+          appState.windowCache.delete(oldest);
+        }
+        appState.windowCache.set(key, { ts: Date.now(), data });
       }
 
-      if (!preserveSelection) {
-        appState.selectedSegId = null;
-        appState.selectedPrediction = null;
-        appState.scrubOffsetMin = null;
-      } else if (appState.selectedSegId != null) {
-        const stillExists = findSegmentById(appState.selectedSegId);
-        if (!stillExists) appState.selectedSegId = null;
-      }
-
-      if (data.mode === 'night' && data.night_start_hour != null && data.night_end_hour != null) {
-        updateNightModeButtonLabel(data.night_start_hour, data.night_end_hour);
-      }
-
-      renderAllWindowViews();
-      updateDateNavButtons();
-      renderDayPicker();
+      applyWindowData(data, { preserveSelection });
     } catch (err) {
+      if (err && err.name === 'AbortError') return;
       dom.dateLabel.textContent = 'Fehler beim Laden';
       dom.wakeEventsList.innerHTML = `<div class="empty-state">Daten konnten nicht geladen werden (${err.message}).</div>`;
     } finally {
-      appState.isLoadingWindow = false;
+      if (appState.windowAbortCtrl === ctrl) {
+        appState.isLoadingWindow = false;
+      }
     }
   }
 
   async function fetchPredictions() {
+    if (appState.predAbortCtrl) {
+      appState.predAbortCtrl.abort();
+    }
+    const ctrl = new AbortController();
+    appState.predAbortCtrl = ctrl;
+
     try {
       const targetDate = getPredictionDate();
-      const data = await apiFetch(`/api/predictions?date=${encodeURIComponent(targetDate)}`);
+      const data = await apiFetch(`/api/predictions?date=${encodeURIComponent(targetDate)}`, {
+        signal: ctrl.signal
+      });
+      if (ctrl.signal.aborted) return;
       appState.predictions = data;
       renderDayPlan();
-      if (appState.windowData) {
+      if (appState.windowData && (appState.mode === 'day24' || appState.activeTab === 'circle')) {
         renderSleepCircle(appState.windowData);
         renderCenterReadout(appState.windowData);
       }
-    } catch (_) {
+    } catch (err) {
+      if (err && err.name === 'AbortError') return;
       appState.predictions = null;
       renderDayPlan();
     }
   }
 
-  async function refreshAllData({ preserveSelection = false } = {}) {
+  async function refreshAfterMutation({ preserveSelection = false } = {}) {
+    clearClientCaches();
     await Promise.all([
-      fetchLive(),
-      fetchDays(),
-      fetchWindow({ preserveSelection }),
+      fetchWindow({ preserveSelection, bypassCache: true }),
       fetchPredictions()
     ]);
+    // Refresh /api/days lazily in the background so UI responds immediately
+    fetchDays();
+  }
+
+  async function refreshAllData({ preserveSelection = false } = {}) {
+    clearClientCaches();
+    await Promise.all([
+      fetchLive(),
+      fetchWindow({ preserveSelection, bypassCache: true }),
+      fetchPredictions()
+    ]);
+    fetchDays();
   }
 
   function findSegmentById(id) {
@@ -712,14 +824,27 @@
     renderSleepCircle(data);
     renderNightBoundaryMenu(data);
     renderCenterReadout(data);
-    renderSummary(data);
-    renderWakeEventsList(data);
-    updateZoomControlsUI();
-    renderDetailCharts(data);
+
+    // Lazy-render hidden tabs so day/mode switching stays instant
+    if (appState.activeTab === 'phases') {
+      renderSummary(data);
+      renderWakeEventsList(data);
+      appState.dirtyTabs.phases = false;
+    } else {
+      appState.dirtyTabs.phases = true;
+    }
+
+    if (appState.activeTab === 'charts') {
+      updateZoomControlsUI();
+      renderDetailCharts(data);
+      appState.dirtyTabs.charts = false;
+    } else {
+      appState.dirtyTabs.charts = true;
+    }
   }
 
   // =========================================================================
-  // Tagesplan & Prognose Card (v0.2.0)
+  // Tagesplan & Prognose Card (v0.2.0 + v0.3.2 Dynamic & AI Profile)
   // =========================================================================
 
   function renderDayPlan() {
@@ -727,6 +852,7 @@
     if (!pred) {
       dom.dayplanWakeBadge.classList.add('hidden');
       dom.dayplanSourceMeta.textContent = '';
+      if (dom.dayplanAiBanner) dom.dayplanAiBanner.classList.add('hidden');
       dom.napTimerBtn.classList.remove('is-running');
       dom.napTimerLabel.textContent = 'Nickerchen starten';
       dom.dayplanTimeline.innerHTML = '<div class="empty-state">Prognose wird vorbereitet…</div>';
@@ -741,17 +867,46 @@
       dom.dayplanWakeBadge.classList.add('hidden');
     }
 
-    // Meta line: age + learned/age-based source
+    // Meta line: age + AI/learned/age-based source
     const metaParts = [];
     if (pred.baby_age_months != null) {
       metaParts.push(`${Math.round(pred.baby_age_months * 10) / 10} Mon.`);
     }
-    if (pred.source === 'hybrid' && pred.learned_days > 0) {
+    if (pred.source === 'ai_hybrid') {
+      metaParts.push(`✨ KI-Profil + ${pred.learned_days} ${pred.learned_days === 1 ? 'Tag' : 'Tage'}`);
+    } else if (pred.source === 'ai_profile') {
+      metaParts.push('✨ KI-Profil');
+    } else if (pred.source === 'hybrid' && pred.learned_days > 0) {
       metaParts.push(`Gelernt (${pred.learned_days} ${pred.learned_days === 1 ? 'Tag' : 'Tage'})`);
     } else {
       metaParts.push('Alters-Richtwert');
     }
     dom.dayplanSourceMeta.textContent = metaParts.join(' · ');
+
+    // Active AI profile banner (summary / live decay weight / 14-day fade-out status)
+    if (dom.dayplanAiBanner) {
+      const aiMeta = pred.ai_profile;
+      if (aiMeta && aiMeta.active && aiMeta.profile) {
+        const p = aiMeta.profile;
+        const pct = aiMeta.effective_weight_pct ?? 0;
+        const fadedOut = Boolean(aiMeta.is_faded_out) || pct <= 0;
+        dom.dayplanAiBanner.classList.remove('hidden');
+        dom.dayplanAiBanner.classList.toggle('is-stale', fadedOut || Boolean(aiMeta.is_stale));
+        const statusHtml = fadedOut
+          ? '<span class="dayplan-ai-banner-stale">Ausgeschlichen (0 %) – neue KI-Analyse empfohlen</span>'
+          : `<span class="mono" style="opacity:0.8">KI-Einfluss: ${pct} % (ab ≥ 15 Min. Abweichung)</span>`;
+        dom.dayplanAiBanner.innerHTML = `
+          <div class="dayplan-ai-banner-top">
+            <span class="dayplan-ai-banner-title">✨ KI-Schlafprofil</span>
+            ${statusHtml}
+          </div>
+          ${p.summary ? `<div class="ai-profile-summary">${escapeHtml(p.summary)}</div>` : ''}
+        `;
+      } else {
+        dom.dayplanAiBanner.classList.add('hidden');
+        dom.dayplanAiBanner.innerHTML = '';
+      }
+    }
 
     // Live nap timer button state
     const activeNap = pred.active_nap || null;
@@ -952,10 +1107,11 @@
       const right = document.createElement('div');
       right.className = 'dayplan-row-right';
 
-      const cd = isToday ? formatCountdown(p.start) : '';
+      const cd = isToday ? formatCountdown(p.start, true) : '';
       if (cd) {
+        const isOverdue = Boolean(p.is_overdue) || cd.startsWith('überfällig');
         const cdBadge = document.createElement('span');
-        cdBadge.className = 'dayplan-countdown mono';
+        cdBadge.className = `dayplan-countdown mono${isOverdue ? ' is-overdue' : ''}`;
         cdBadge.textContent = cd;
         right.appendChild(cdBadge);
       }
@@ -1567,9 +1723,17 @@
     if (appState.windowData) {
       renderSleepCircle(appState.windowData);
       renderCenterReadout(appState.windowData);
-      renderWakeEventsList(appState.windowData);
-      updateZoomControlsUI();
-      renderDetailCharts(appState.windowData);
+      if (appState.activeTab === 'phases') {
+        renderWakeEventsList(appState.windowData);
+      } else {
+        appState.dirtyTabs.phases = true;
+      }
+      if (appState.activeTab === 'charts') {
+        updateZoomControlsUI();
+        renderDetailCharts(appState.windowData);
+      } else {
+        appState.dirtyTabs.charts = true;
+      }
     }
   }
 
@@ -1582,9 +1746,17 @@
     if (appState.windowData) {
       renderSleepCircle(appState.windowData);
       renderCenterReadout(appState.windowData);
-      renderWakeEventsList(appState.windowData);
-      updateZoomControlsUI();
-      renderDetailCharts(appState.windowData);
+      if (appState.activeTab === 'phases') {
+        renderWakeEventsList(appState.windowData);
+      } else {
+        appState.dirtyTabs.phases = true;
+      }
+      if (appState.activeTab === 'charts') {
+        updateZoomControlsUI();
+        renderDetailCharts(appState.windowData);
+      } else {
+        appState.dirtyTabs.charts = true;
+      }
     }
   }
 
@@ -1636,7 +1808,7 @@
       })
     });
     appState.selectedSegId = null;
-    await refreshAllData({ preserveSelection: false });
+    await refreshAfterMutation({ preserveSelection: false });
   }
 
   async function dismissWakeEvent(wake) {
@@ -1663,7 +1835,7 @@
       await apiFetch(`/api/wake-overrides/${encodeURIComponent(overrideId)}`, {
         method: 'DELETE'
       });
-      await refreshAllData({ preserveSelection: false });
+      await refreshAfterMutation({ preserveSelection: false });
     } catch (err) {
       console.error('Fehler beim Wiederherstellen der Korrektur:', err);
     }
@@ -1919,7 +2091,7 @@
         method: 'PUT',
         body: JSON.stringify(payload)
       });
-      await refreshAllData({ preserveSelection: false });
+      await refreshAfterMutation({ preserveSelection: false });
     } catch (err) {
       console.error('Fehler beim Speichern der Nachtschlaf-Grenze:', err);
     }
@@ -2129,7 +2301,7 @@
           body: JSON.stringify({ start: nowIso, end: null, note: '' })
         });
       }
-      await refreshAllData({ preserveSelection: false });
+      await refreshAfterMutation({ preserveSelection: false });
     } catch (err) {
       console.error('Fehler beim Nickerchen-Timer:', err);
     } finally {
@@ -2226,7 +2398,7 @@
         });
       }
       closeNapModal();
-      await refreshAllData({ preserveSelection: false });
+      await refreshAfterMutation({ preserveSelection: false });
     } catch (err) {
       showNapStatus(`Speichern fehlgeschlagen: ${err.message}`);
     } finally {
@@ -2243,7 +2415,7 @@
         method: 'DELETE'
       });
       closeNapModal();
-      await refreshAllData({ preserveSelection: false });
+      await refreshAfterMutation({ preserveSelection: false });
     } catch (err) {
       showNapStatus(`Löschen fehlgeschlagen: ${err.message}`);
     } finally {
@@ -2772,8 +2944,16 @@
       });
     }
 
-    if (target === 'charts' && appState.windowData) {
+    if (target === 'phases' && appState.windowData && appState.dirtyTabs.phases) {
+      renderSummary(appState.windowData);
+      renderWakeEventsList(appState.windowData);
+      appState.dirtyTabs.phases = false;
+    }
+
+    if (target === 'charts' && appState.windowData && appState.dirtyTabs.charts) {
+      updateZoomControlsUI();
       renderDetailCharts(appState.windowData);
+      appState.dirtyTabs.charts = false;
     }
 
     window.scrollTo({ top: 0, behavior: 'instant' });
@@ -2823,7 +3003,7 @@
   }
 
   // =========================================================================
-  // Anonymized LLM Export Modal (Gemini / Claude, 100% Free)
+  // Anonymized LLM Export & AI Profile Import Modal (Gemini / Claude, 100% Free)
   // =========================================================================
 
   function showLlmStatus(message, isError = false) {
@@ -2872,6 +3052,177 @@
     setTimeout(() => URL.revokeObjectURL(url), 1000);
   }
 
+  function renderAiProfileCard(container, profile, { isPreview = false, meta = null } = {}) {
+    if (!container || !profile) {
+      if (container) {
+        container.classList.add('hidden');
+        container.innerHTML = '';
+      }
+      return;
+    }
+
+    const wwStr = (profile.wake_windows_min || []).map((w) => `${w}m`).join(' → ');
+    const durStr = (profile.nap_durations_min || []).map((d) => `${d}m`).join(', ');
+    const bedStr = `${profile.bedtime_earliest || '18:15'} – ${profile.bedtime_latest || '21:00'} Uhr`;
+
+    let headerRight = '';
+    if (isPreview) {
+      headerRight = '<span class="dayplan-note-chip">Vorschau · gültig</span>';
+    } else {
+      const pct = meta ? (meta.effective_weight_pct ?? 0) : (profile.effective_weight_pct ?? 0);
+      const fadedOut = Boolean((meta && meta.is_faded_out) || profile.is_faded_out || pct <= 0);
+      const staleMark = fadedOut
+        ? '<span class="dayplan-ai-banner-stale">Ausgeschlichen (0 %)</span>'
+        : `<span class="mono" style="opacity:0.8">Einfluss: ${pct} %</span>`;
+      headerRight = `
+        <div style="display:flex;align-items:center;gap:8px;">
+          ${staleMark}
+          <button type="button" id="ai-delete-profile-btn" class="nb-reset-btn" title="KI-Profil entfernen und auf Standard zurücksetzen">Entfernen</button>
+        </div>
+      `;
+    }
+
+    const tipsHtml = Array.isArray(profile.tips) && profile.tips.length > 0
+      ? `<ul class="ai-profile-tips">${profile.tips.map((t) => `<li>${escapeHtml(t)}</li>`).join('')}</ul>`
+      : '';
+
+    container.innerHTML = `
+      <div class="ai-profile-header">
+        <span class="ai-profile-title">${isPreview ? '✓ Erkannte KI-Parameter' : '✨ Aktives KI-Schlafprofil'}</span>
+        ${headerRight}
+      </div>
+      <div class="ai-profile-grid">
+        <div class="ai-profile-kv">
+          <span class="ai-profile-kv-label">Wachfenster (Min.)</span>
+          <span class="ai-profile-kv-val mono">${escapeHtml(wwStr)}</span>
+        </div>
+        <div class="ai-profile-kv">
+          <span class="ai-profile-kv-label">Nickerchen-Dauer (${profile.nap_count}×)</span>
+          <span class="ai-profile-kv-val mono">${escapeHtml(durStr)}</span>
+        </div>
+        <div class="ai-profile-kv">
+          <span class="ai-profile-kv-label">Ziel-Bettzeitfenster</span>
+          <span class="ai-profile-kv-val mono">${escapeHtml(bedStr)}</span>
+        </div>
+      </div>
+      ${profile.summary ? `<div class="ai-profile-summary">${escapeHtml(profile.summary)}</div>` : ''}
+      ${tipsHtml}
+    `;
+    container.classList.remove('hidden');
+
+    if (!isPreview) {
+      const delBtn = container.querySelector('#ai-delete-profile-btn');
+      if (delBtn) {
+        delBtn.addEventListener('click', handleDeleteAiProfile);
+      }
+    }
+  }
+
+  async function loadActiveAiProfile() {
+    try {
+      const data = await apiFetch('/api/ai-profile');
+      appState.aiProfile = data;
+      if (data && data.active && data.profile) {
+        renderAiProfileCard(dom.aiProfileActiveCard, data.profile, { isPreview: false, meta: data });
+      } else if (dom.aiProfileActiveCard) {
+        dom.aiProfileActiveCard.classList.add('hidden');
+        dom.aiProfileActiveCard.innerHTML = '';
+      }
+    } catch (_) {
+      if (dom.aiProfileActiveCard) dom.aiProfileActiveCard.classList.add('hidden');
+    }
+  }
+
+  async function handlePreviewAiProfile() {
+    hideLlmStatus();
+    const rawText = (dom.aiImportInput && dom.aiImportInput.value || '').trim();
+    if (!rawText) {
+      showLlmStatus('Bitte zuerst die KI-Antwort oder den JSON-Block einfügen.', true);
+      return;
+    }
+    if (dom.aiPreviewBtn) dom.aiPreviewBtn.disabled = true;
+    try {
+      const res = await apiFetch('/api/ai-profile/preview', {
+        method: 'POST',
+        body: JSON.stringify({ raw_text: rawText })
+      });
+      renderAiProfileCard(dom.aiImportPreview, res.profile, { isPreview: true });
+      showLlmStatus('JSON erfolgreich erkannt! Prüfe die Werte und klicke auf „Für Vorhersagen übernehmen“.', false);
+    } catch (err) {
+      if (dom.aiImportPreview) dom.aiImportPreview.classList.add('hidden');
+      showLlmStatus(err.message || 'Konnte kein gültiges KI-Profil erkennen.', true);
+    } finally {
+      if (dom.aiPreviewBtn) dom.aiPreviewBtn.disabled = false;
+    }
+  }
+
+  async function handleApplyAiProfile() {
+    hideLlmStatus();
+    const rawText = (dom.aiImportInput && dom.aiImportInput.value || '').trim();
+    if (!rawText) {
+      showLlmStatus('Bitte zuerst die KI-Antwort oder den JSON-Block einfügen.', true);
+      return;
+    }
+    if (dom.aiApplyBtn) dom.aiApplyBtn.disabled = true;
+    try {
+      const res = await apiFetch('/api/ai-profile', {
+        method: 'POST',
+        body: JSON.stringify({ raw_text: rawText })
+      });
+      appState.aiProfile = res;
+      if (res && res.profile) {
+        renderAiProfileCard(dom.aiProfileActiveCard, res.profile, { isPreview: false, meta: res });
+      }
+      if (dom.aiImportPreview) dom.aiImportPreview.classList.add('hidden');
+      if (dom.aiImportInput) dom.aiImportInput.value = '';
+      clearClientCaches();
+      await fetchPredictions();
+      showLlmStatus('KI-Schlafprofil gespeichert! Die Nickerchen- & Bettzeit-Prognose nutzt ab sofort diese Werte.', false);
+    } catch (err) {
+      showLlmStatus(err.message || 'Import fehlgeschlagen.', true);
+    } finally {
+      if (dom.aiApplyBtn) dom.aiApplyBtn.disabled = false;
+    }
+  }
+
+  async function handleDeleteAiProfile() {
+    hideLlmStatus();
+    try {
+      await apiFetch('/api/ai-profile', { method: 'DELETE' });
+      appState.aiProfile = { active: false, profile: null };
+      if (dom.aiProfileActiveCard) {
+        dom.aiProfileActiveCard.classList.add('hidden');
+        dom.aiProfileActiveCard.innerHTML = '';
+      }
+      clearClientCaches();
+      await fetchPredictions();
+      showLlmStatus('KI-Profil entfernt. Die App nutzt wieder deine lokalen Daten & Alters-Richtwerte.', false);
+    } catch (err) {
+      showLlmStatus(`Entfernen fehlgeschlagen: ${err.message}`, true);
+    }
+  }
+
+  function switchLlmTab(tabName) {
+    const target = tabName === 'import' ? 'import' : 'export';
+    appState.llmTab = target;
+    hideLlmStatus();
+    if (dom.llmTabSwitch) {
+      dom.llmTabSwitch.querySelectorAll('.segmented-btn').forEach((btn) => {
+        const active = btn.dataset.llmTab === target;
+        btn.classList.toggle('active', active);
+        btn.setAttribute('aria-selected', active ? 'true' : 'false');
+      });
+    }
+    if (dom.llmPanelExport) dom.llmPanelExport.classList.toggle('hidden', target !== 'export');
+    if (dom.llmPanelImport) dom.llmPanelImport.classList.toggle('hidden', target !== 'import');
+
+    if (target === 'import') {
+      loadActiveAiProfile();
+    } else if (!appState.llmExportData) {
+      loadLlmExport();
+    }
+  }
+
   async function loadLlmExport() {
     hideLlmStatus();
     if (!dom.llmPreviewText || !dom.llmStatsBar) return;
@@ -2909,7 +3260,7 @@
     }
   }
 
-  function openLlmModal() {
+  function openLlmModal(initialTab = 'export') {
     if (!dom.llmModal) return;
     if (dom.llmIncludeNotes) {
       dom.llmIncludeNotes.checked = appState.llmIncludeNotes;
@@ -2920,7 +3271,10 @@
       });
     }
     dom.llmModal.classList.remove('hidden');
-    loadLlmExport();
+    switchLlmTab(initialTab);
+    if (initialTab === 'export') {
+      loadLlmExport();
+    }
   }
 
   function closeLlmModal() {
@@ -2936,7 +3290,7 @@
         window.open(openUrl, '_blank', 'noopener,noreferrer');
         showLlmStatus(
           copied
-            ? `Anonymisierter Prompt kopiert! Einfach in ${targetName} einfügen (Strg+V / Einfügen).`
+            ? `Anonymisierter Prompt kopiert! Einfach in ${targetName} einfügen und danach die Antwort unter „KI-Analyse importieren“ einfügen.`
             : `${targetName} geöffnet. Falls Kopieren blockiert wurde, bitte Text oben manuell kopieren.`,
           !copied
         );
@@ -2974,10 +3328,10 @@
     });
 
     if (dom.llmExportBtn) {
-      dom.llmExportBtn.addEventListener('click', openLlmModal);
+      dom.llmExportBtn.addEventListener('click', () => openLlmModal('export'));
     }
     if (dom.dayplanLlmBtn) {
-      dom.dayplanLlmBtn.addEventListener('click', openLlmModal);
+      dom.dayplanLlmBtn.addEventListener('click', () => openLlmModal('export'));
     }
     if (dom.closeLlmBtn) {
       dom.closeLlmBtn.addEventListener('click', closeLlmModal);
@@ -2986,6 +3340,19 @@
       dom.llmModal.addEventListener('click', (ev) => {
         if (ev.target === dom.llmModal) closeLlmModal();
       });
+    }
+    if (dom.llmTabSwitch) {
+      dom.llmTabSwitch.addEventListener('click', (ev) => {
+        const btn = ev.target.closest('.segmented-btn');
+        if (!btn || !btn.dataset.llmTab) return;
+        switchLlmTab(btn.dataset.llmTab);
+      });
+    }
+    if (dom.aiPreviewBtn) {
+      dom.aiPreviewBtn.addEventListener('click', handlePreviewAiProfile);
+    }
+    if (dom.aiApplyBtn) {
+      dom.aiApplyBtn.addEventListener('click', handleApplyAiProfile);
     }
     if (dom.llmDaysSwitch) {
       dom.llmDaysSwitch.addEventListener('click', (ev) => {

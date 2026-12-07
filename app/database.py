@@ -39,6 +39,7 @@ CREATE TABLE IF NOT EXISTS readings (
 );
 
 CREATE INDEX IF NOT EXISTS idx_readings_epoch ON readings(epoch);
+CREATE INDEX IF NOT EXISTS idx_readings_epoch_id ON readings(epoch, id);
 
 CREATE TABLE IF NOT EXISTS settings (
     key TEXT PRIMARY KEY,
@@ -78,7 +79,16 @@ CREATE TABLE IF NOT EXISTS night_boundaries (
     end_epoch INTEGER,
     updated_at TEXT NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS ai_sleep_profiles (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    schema_version TEXT NOT NULL,
+    profile_json TEXT NOT NULL,
+    imported_at TEXT NOT NULL
+);
 """
+
+_WAL_INITIALIZED_PATHS: set[str] = set()
 
 
 @asynccontextmanager
@@ -86,11 +96,14 @@ async def get_connection(db_path: Path | str = DB_PATH) -> AsyncIterator[aiosqli
     """Open an async SQLite connection configured with WAL mode and Row factory."""
     path = Path(db_path)
     path.parent.mkdir(parents=True, exist_ok=True)
+    resolved_str = str(path.resolve())
     conn = await aiosqlite.connect(str(path))
     conn.row_factory = aiosqlite.Row
     try:
-        await conn.execute("PRAGMA journal_mode=WAL;")
-        await conn.execute("PRAGMA synchronous=NORMAL;")
+        if resolved_str not in _WAL_INITIALIZED_PATHS:
+            await conn.execute("PRAGMA journal_mode=WAL;")
+            await conn.execute("PRAGMA synchronous=NORMAL;")
+            _WAL_INITIALIZED_PATHS.add(resolved_str)
         await conn.execute("PRAGMA busy_timeout=5000;")
         yield conn
     finally:
@@ -308,6 +321,32 @@ async def get_readings_in_range(
         ) as cursor:
             rows = await cursor.fetchall()
             return [dict(row) for row in rows]
+
+
+async def get_readings_for_analysis(
+    db_path: Path | str, start_epoch: int, end_epoch: int
+) -> list[dict[str, Any]]:
+    """Fetch only the columns needed for sleep analysis (skips heavy raw_json/alerts blobs)."""
+    async with get_connection(db_path) as conn:
+        conn.row_factory = None
+        async with conn.execute(
+            "SELECT epoch, heart_rate, oxygen, movement, sleep_state, sock_disconnected "
+            "FROM readings WHERE epoch >= ? AND epoch <= ? "
+            "ORDER BY epoch ASC, id ASC",
+            (int(start_epoch), int(end_epoch)),
+        ) as cursor:
+            rows = await cursor.fetchall()
+            return [
+                {
+                    "epoch": r[0],
+                    "heart_rate": r[1],
+                    "oxygen": r[2],
+                    "movement": r[3],
+                    "sleep_state": r[4],
+                    "sock_disconnected": r[5],
+                }
+                for r in rows
+            ]
 
 
 async def get_reading_epoch_bounds(db_path: Path | str = DB_PATH) -> tuple[int | None, int | None]:
@@ -645,6 +684,60 @@ async def delete_night_boundary(db_path: Path | str, night_date: str) -> bool:
         cursor = await conn.execute(
             "DELETE FROM night_boundaries WHERE night_date = ?", (night_date,)
         )
+        await conn.commit()
+        return (cursor.rowcount or 0) > 0
+
+
+async def get_ai_profile(db_path: Path | str = DB_PATH) -> dict[str, Any] | None:
+    """Return the active imported AI sleep profile dict, or None if not set."""
+    async with get_connection(db_path) as conn:
+        async with conn.execute(
+            "SELECT schema_version, profile_json, imported_at FROM ai_sleep_profiles WHERE id = 1"
+        ) as cursor:
+            row = await cursor.fetchone()
+            if not row:
+                return None
+            try:
+                profile = json.loads(str(row["profile_json"]))
+            except json.JSONDecodeError:
+                return None
+            if not isinstance(profile, dict):
+                return None
+            profile["schema"] = str(row["schema_version"])
+            profile["imported_at"] = str(row["imported_at"])
+            return profile
+
+
+async def save_ai_profile(
+    db_path: Path | str,
+    profile: dict[str, Any],
+    imported_at: str | None = None,
+) -> dict[str, Any]:
+    """Persist the active imported AI sleep profile (upsert id=1)."""
+    ts = imported_at or datetime.now().strftime("%Y-%m-%dT%H:%M:%S")
+    schema_ver = str(profile.get("schema") or "owlet-schlafkreis-ai-profile-v1")
+    payload = dict(profile)
+    payload["schema"] = schema_ver
+    payload["imported_at"] = ts
+    serialized = json.dumps(payload, ensure_ascii=False)
+    async with get_connection(db_path) as conn:
+        await conn.execute(
+            "INSERT INTO ai_sleep_profiles (id, schema_version, profile_json, imported_at) "
+            "VALUES (1, ?, ?, ?) "
+            "ON CONFLICT(id) DO UPDATE SET "
+            "schema_version = excluded.schema_version, "
+            "profile_json = excluded.profile_json, "
+            "imported_at = excluded.imported_at",
+            (schema_ver, serialized, ts),
+        )
+        await conn.commit()
+    return payload
+
+
+async def delete_ai_profile(db_path: Path | str = DB_PATH) -> bool:
+    """Delete the active imported AI sleep profile. Returns True if deleted."""
+    async with get_connection(db_path) as conn:
+        cursor = await conn.execute("DELETE FROM ai_sleep_profiles WHERE id = 1")
         await conn.commit()
         return (cursor.rowcount or 0) > 0
 

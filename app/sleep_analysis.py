@@ -2,16 +2,25 @@
 
 from __future__ import annotations
 
+import asyncio
 from collections import Counter
 from datetime import date, datetime, timedelta
 from pathlib import Path
 import statistics
 from typing import Any, Literal
 
+from app.cache import (
+    get_cached_day_summary,
+    get_cached_days_list,
+    get_cached_window,
+    set_cached_day_summary,
+    set_cached_days_list,
+    set_cached_window,
+)
 from app.database import (
     get_night_boundaries_for_dates,
     get_reading_epoch_bounds,
-    get_readings_in_range,
+    get_readings_for_analysis,
     list_manual_naps,
     list_wake_overrides,
 )
@@ -1041,6 +1050,7 @@ def analyze_readings(
     manual_naps: list[dict[str, Any]] | None = None,
     custom_boundaries: dict[str, dict[str, Any]] | None = None,
     now: datetime | None = None,
+    include_timeseries: bool = True,
 ) -> dict[str, Any]:
     """Run full sleep-circle analysis on a list of readings for the specified window."""
     current = now or datetime.now()
@@ -1142,13 +1152,16 @@ def analyze_readings(
             }
         )
 
-    bucket_sec = 60 if mode == "night" else 120
-    timeseries = _build_timeseries(
-        readings=scoped,
-        window_start_epoch=start_epoch,
-        bucket_sec=bucket_sec,
-        wake_movement_threshold=wake_movement_threshold,
-    )
+    if include_timeseries:
+        bucket_sec = 60 if mode == "night" else 120
+        timeseries = _build_timeseries(
+            readings=scoped,
+            window_start_epoch=start_epoch,
+            bucket_sec=bucket_sec,
+            wake_movement_threshold=wake_movement_threshold,
+        )
+    else:
+        timeseries = []
 
     summary = _compute_summary(segments=segments, wake_events=wake_events, readings=scoped)
 
@@ -1182,6 +1195,8 @@ async def get_window_analysis(
     wake_min_duration_min: int = 5,
     wake_sensitivity: str = "balanced",
     now: datetime | None = None,
+    include_timeseries: bool = True,
+    use_cache: bool = True,
 ) -> dict[str, Any]:
     """Fetch readings, overrides, naps, and custom night boundaries and analyze them."""
     current = now or datetime.now()
@@ -1194,18 +1209,42 @@ async def get_window_analysis(
     )
     start_epoch = int(win["window_start_dt"].timestamp())
     end_epoch = int(win["window_end_dt"].timestamp())
+    now_epoch = int(current.timestamp())
     target_date = date.fromisoformat(win["date"])
+    is_live_window = end_epoch >= (now_epoch - 300)
+
+    # Cache past windows aggressively; live windows use short TTL when using wall clock.
+    can_use_cache = use_cache and (now is None or not is_live_window)
+    cache_key = (
+        mode,
+        win["date"],
+        night_start_hour,
+        night_end_hour,
+        wake_movement_threshold,
+        wake_min_duration_min,
+        wake_sensitivity,
+        include_timeseries,
+    )
+    if can_use_cache:
+        cached = get_cached_window(db_path, cache_key)
+        if cached is not None:
+            return cached
+
     boundary_dates = (
         [target_date.isoformat()]
         if mode == "night"
         else [(target_date - timedelta(days=1)).isoformat(), target_date.isoformat()]
     )
 
-    readings = await get_readings_in_range(db_path, start_epoch, end_epoch)
-    wake_overrides = await list_wake_overrides(db_path, start_epoch, end_epoch)
-    manual_naps = await list_manual_naps(db_path, start_epoch, end_epoch)
-    custom_boundaries = await get_night_boundaries_for_dates(db_path, boundary_dates)
-    return analyze_readings(
+    readings, wake_overrides, manual_naps, custom_boundaries = await asyncio.gather(
+        get_readings_for_analysis(db_path, start_epoch, end_epoch),
+        list_wake_overrides(db_path, start_epoch, end_epoch),
+        list_manual_naps(db_path, start_epoch, end_epoch),
+        get_night_boundaries_for_dates(db_path, boundary_dates),
+    )
+
+    result = await asyncio.to_thread(
+        analyze_readings,
         readings=readings,
         mode=mode,
         date_str=win["date"],
@@ -1218,7 +1257,12 @@ async def get_window_analysis(
         manual_naps=manual_naps,
         custom_boundaries=custom_boundaries,
         now=current,
+        include_timeseries=include_timeseries,
     )
+
+    if can_use_cache:
+        set_cached_window(db_path, cache_key, result, is_live=is_live_window)
+    return result
 
 
 async def get_available_days(
@@ -1232,15 +1276,31 @@ async def get_available_days(
     now: datetime | None = None,
 ) -> list[dict[str, Any]]:
     """Return available dates (newest first) with sleep summary metrics."""
+    list_cache_key = (
+        mode,
+        night_start_hour,
+        night_end_hour,
+        wake_movement_threshold,
+        wake_min_duration_min,
+        wake_sensitivity,
+    )
+    if now is None:
+        cached_list = get_cached_days_list(db_path, list_cache_key)
+        if cached_list is not None:
+            return cached_list
+
     min_ep, max_ep = await get_reading_epoch_bounds(db_path)
     if min_ep is None or max_ep is None:
         return []
 
     current = now or datetime.now()
+    now_epoch = int(current.timestamp())
     min_date = datetime.fromtimestamp(min_ep).date() - timedelta(days=1)
     max_date = datetime.fromtimestamp(max_ep).date()
 
-    results: list[dict[str, Any]] = []
+    # Build the list of candidate windows first
+    windows: list[dict[str, Any]] = []
+    all_boundary_dates: set[str] = set()
     cursor_date = max_date
     while cursor_date >= min_date:
         d_str = cursor_date.isoformat()
@@ -1251,13 +1311,71 @@ async def get_available_days(
             night_end_hour=night_end_hour,
             now=current,
         )
+        windows.append(win)
+        all_boundary_dates.add(d_str)
+        if mode == "day24":
+            all_boundary_dates.add((cursor_date - timedelta(days=1)).isoformat())
+        cursor_date -= timedelta(days=1)
+
+    if not windows:
+        return []
+
+    global_start_ep = int(windows[-1]["window_start_dt"].timestamp())
+    global_end_ep = int(windows[0]["window_end_dt"].timestamp())
+
+    # Batch-fetch overrides, naps, and custom boundaries in 3 queries instead of 3*N
+    all_naps, all_overrides, all_boundaries = await asyncio.gather(
+        list_manual_naps(db_path, global_start_ep, global_end_ep),
+        list_wake_overrides(db_path, global_start_ep, global_end_ep),
+        get_night_boundaries_for_dates(db_path, sorted(all_boundary_dates)),
+    )
+
+    results: list[dict[str, Any]] = []
+    for win in windows:
+        d_str = win["date"]
         start_epoch = int(win["window_start_dt"].timestamp())
         end_epoch = int(win["window_end_dt"].timestamp())
-        readings = await get_readings_in_range(db_path, start_epoch, end_epoch)
-        manual_naps = await list_manual_naps(db_path, start_epoch, end_epoch)
-        if readings or manual_naps:
-            wake_overrides = await list_wake_overrides(db_path, start_epoch, end_epoch)
-            analysis = analyze_readings(
+        is_live_window = end_epoch >= (now_epoch - 300)
+
+        day_key = (
+            mode,
+            d_str,
+            night_start_hour,
+            night_end_hour,
+            wake_movement_threshold,
+            wake_min_duration_min,
+            wake_sensitivity,
+        )
+        if now is None or not is_live_window:
+            cached_day = get_cached_day_summary(db_path, day_key)
+            if cached_day is not None:
+                if cached_day.get("_has_data", True):
+                    results.append(
+                        {
+                            "date": cached_day["date"],
+                            "label": cached_day["label"],
+                            "total_sleep_min": cached_day["total_sleep_min"],
+                            "wake_count": cached_day["wake_count"],
+                        }
+                    )
+                continue
+
+        day_naps = [
+            nap
+            for nap in all_naps
+            if (nap.get("end_epoch") is None or int(nap["end_epoch"]) >= start_epoch)
+            and int(nap["start_epoch"]) <= end_epoch
+        ]
+        readings = await get_readings_for_analysis(db_path, start_epoch, end_epoch)
+
+        if readings or day_naps:
+            day_overrides = [
+                ov
+                for ov in all_overrides
+                if int(ov["end_epoch"]) >= start_epoch and int(ov["start_epoch"]) <= end_epoch
+            ]
+            analysis = await asyncio.to_thread(
+                analyze_readings,
                 readings=readings,
                 mode=mode,
                 date_str=d_str,
@@ -1266,18 +1384,29 @@ async def get_available_days(
                 wake_movement_threshold=wake_movement_threshold,
                 wake_min_duration_min=wake_min_duration_min,
                 wake_sensitivity=wake_sensitivity,
-                wake_overrides=wake_overrides,
-                manual_naps=manual_naps,
+                wake_overrides=day_overrides,
+                manual_naps=day_naps,
+                custom_boundaries=all_boundaries,
                 now=current,
+                include_timeseries=False,
             )
-            results.append(
-                {
-                    "date": analysis["date"],
-                    "label": analysis["label"],
-                    "total_sleep_min": analysis["summary"]["total_sleep_min"],
-                    "wake_count": analysis["summary"]["wake_count"],
-                }
-            )
-        cursor_date -= timedelta(days=1)
+            entry = {
+                "date": analysis["date"],
+                "label": analysis["label"],
+                "total_sleep_min": analysis["summary"]["total_sleep_min"],
+                "wake_count": analysis["summary"]["wake_count"],
+            }
+            results.append(entry)
+            if now is None or not is_live_window:
+                set_cached_day_summary(
+                    db_path, day_key, {**entry, "_has_data": True}, is_live=is_live_window
+                )
+        else:
+            if now is None or not is_live_window:
+                set_cached_day_summary(
+                    db_path, day_key, {"_has_data": False}, is_live=is_live_window
+                )
 
+    if now is None:
+        set_cached_days_list(db_path, list_cache_key, results)
     return results

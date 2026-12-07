@@ -1,4 +1,4 @@
-"""Hybrid nap and bedtime prediction engine for Owlet Schlafkreis."""
+"""Hybrid & AI-calibrated nap and bedtime prediction engine for Owlet Schlafkreis."""
 
 from __future__ import annotations
 
@@ -7,11 +7,13 @@ from pathlib import Path
 import statistics
 from typing import Any
 
-from app.database import get_active_nap, get_settings
+from app.ai_profile import AI_MIN_SIGNIFICANT_DELTA_MIN, enrich_ai_profile_meta
+from app.database import get_active_nap, get_ai_profile, get_settings
 from app.sleep_analysis import get_window_analysis
 
 DEFAULT_AGE_MONTHS = 6.0
 MIN_NAP_DURATION_MIN = 15.0
+MIN_AWAKE_CONFIRM_MIN = 10.0  # Minimum continuous awake time after sock-sleep before recalculating
 
 
 def calculate_age_months(birthdate_str: str, ref_date: date) -> float:
@@ -42,10 +44,15 @@ def age_baseline_schedule(age_months: float) -> tuple[list[int], int]:
     return [280, 310], 105
 
 
-def _merge_sleep_episodes(segments: list[dict[str, Any]]) -> list[dict[str, Any]]:
+def _merge_sleep_episodes(
+    segments: list[dict[str, Any]],
+    max_gap_sec: float = MIN_AWAKE_CONFIRM_MIN * 60.0,
+) -> list[dict[str, Any]]:
     """Merge contiguous deep/light segments into sleep episodes.
 
-    Preserves manual nap metadata when an episode originates from a manual nap.
+    Non-manual sleep segments separated by less than `max_gap_sec` (default 10 min)
+    are merged into a single sleep episode so brief arousals do not prematurely split
+    a nap or trigger a recalculation.
     """
     episodes: list[dict[str, Any]] = []
     for seg in segments:
@@ -64,9 +71,10 @@ def _merge_sleep_episodes(segments: list[dict[str, Any]]) -> list[dict[str, Any]
             episodes
             and not episodes[-1]["is_manual"]
             and not is_manual
-            and (start_dt - episodes[-1]["end_dt"]).total_seconds() <= 60
+            and (start_dt - episodes[-1]["end_dt"]).total_seconds() < max_gap_sec
         ):
-            episodes[-1]["end_dt"] = end_dt
+            if end_dt > episodes[-1]["end_dt"]:
+                episodes[-1]["end_dt"] = end_dt
             episodes[-1]["duration_min"] = round(
                 (episodes[-1]["end_dt"] - episodes[-1]["start_dt"]).total_seconds() / 60.0, 1
             )
@@ -90,8 +98,17 @@ async def _extract_day_sleep_structure(
     settings: dict[str, Any],
     now: datetime,
     active_nap_id: int | None = None,
+    require_awake_confirm: bool = False,
 ) -> dict[str, Any]:
-    """Extract morning wake-up, daytime naps, and evening bedtime for a calendar date."""
+    """Extract morning wake-up, daytime naps, and evening bedtime for a calendar date.
+
+    When `require_awake_confirm=True` (used for today's live forecast):
+    - Manual naps (already stopped) count immediately without the 10-min wait.
+    - Sock-detected naps only count as completed once the baby has stayed awake for
+      at least MIN_AWAKE_CONFIRM_MIN (10 min) after waking (or if another sleep
+      episode occurred later). While sleeping with the sock or awake < 10 min,
+      the episode is returned as `pending_sock_nap` and does not shift predictions yet.
+    """
     analysis = await get_window_analysis(
         db_path=db_path,
         mode="day24",
@@ -102,8 +119,12 @@ async def _extract_day_sleep_structure(
         wake_min_duration_min=int(settings.get("wake_min_duration_min", 5)),
         wake_sensitivity=str(settings.get("wake_sensitivity", "balanced")),
         now=now,
+        include_timeseries=False,
     )
-    episodes = _merge_sleep_episodes(analysis.get("segments", []))
+    episodes = _merge_sleep_episodes(
+        analysis.get("segments", []),
+        max_gap_sec=MIN_AWAKE_CONFIRM_MIN * 60.0,
+    )
     nb = analysis.get("night_boundary") or {}
 
     day_0430 = datetime(target_date.year, target_date.month, target_date.day, 4, 30, 0)
@@ -148,7 +169,7 @@ async def _extract_day_sleep_structure(
 
     # 2. Extract daytime naps (between morning_wake and evening bedtime, >= 15 min)
     nap_search_start = morning_wake_dt if morning_wake_detected else day_0630
-    daytime_naps: list[dict[str, Any]] = []
+    candidate_naps: list[dict[str, Any]] = []
     evening_bedtime_dt: datetime | None = None
     if nb.get("start_is_manual") and nb.get("start"):
         try:
@@ -169,12 +190,39 @@ async def _extract_day_sleep_structure(
             and ep["start_dt"] < nap_upper_cutoff
             and ep["duration_min"] >= MIN_NAP_DURATION_MIN
         ):
-            daytime_naps.append(ep)
+            candidate_naps.append(ep)
+
+    daytime_naps: list[dict[str, Any]] = []
+    pending_sock_nap: dict[str, Any] | None = None
+
+    if require_awake_confirm and target_date == now.date():
+        confirm_sec = MIN_AWAKE_CONFIRM_MIN * 60.0
+        for idx, ep in enumerate(candidate_naps):
+            if ep["is_manual"]:
+                # Manual naps take effect immediately upon saving/stopping
+                daytime_naps.append(ep)
+                continue
+            has_later_nap = idx < len(candidate_naps) - 1
+            awake_after_sec = (now - ep["end_dt"]).total_seconds()
+            if has_later_nap or awake_after_sec >= confirm_sec:
+                daytime_naps.append(ep)
+            else:
+                awake_min = max(0.0, round(awake_after_sec / 60.0, 1))
+                pending_sock_nap = {
+                    "start": ep["start_dt"].strftime("%Y-%m-%dT%H:%M:%S"),
+                    "end": ep["end_dt"].strftime("%Y-%m-%dT%H:%M:%S"),
+                    "duration_min": ep["duration_min"],
+                    "awake_since_min": awake_min,
+                    "confirm_in_min": max(0.0, round(MIN_AWAKE_CONFIRM_MIN - awake_min, 1)),
+                }
+    else:
+        daytime_naps = candidate_naps
 
     return {
         "morning_wake_dt": morning_wake_dt,
         "morning_wake_detected": morning_wake_detected,
         "daytime_naps": daytime_naps,
+        "pending_sock_nap": pending_sock_nap,
         "evening_bedtime_dt": evening_bedtime_dt,
     }
 
@@ -184,12 +232,20 @@ def _offset_from(base_dt: datetime, dt: datetime) -> float:
     return round((dt - base_dt).total_seconds() / 60.0, 1)
 
 
+def _parse_hhmm_on_date(target_date: date, hhmm: str, fallback_h: int, fallback_m: int) -> datetime:
+    try:
+        h_str, m_str = hhmm.strip().split(":")
+        return datetime(target_date.year, target_date.month, target_date.day, int(h_str), int(m_str), 0)
+    except Exception:
+        return datetime(target_date.year, target_date.month, target_date.day, fallback_h, fallback_m, 0)
+
+
 async def get_day_predictions(
     db_path: Path | str,
     date_str: str | None = None,
     now: datetime | None = None,
 ) -> dict[str, Any]:
-    """Compute hybrid nap and bedtime predictions for the requested calendar day."""
+    """Compute dynamic hybrid / AI-calibrated nap and bedtime predictions for a calendar day."""
     current = now or datetime.now()
     target_date = date.fromisoformat(date_str) if date_str else current.date()
     day_start = datetime(target_date.year, target_date.month, target_date.day, 0, 0, 0)
@@ -203,9 +259,14 @@ async def get_day_predictions(
     baby_age_months = calculate_age_months(str(settings.get("baby_birthdate", "")), target_date)
     baseline_wws, baseline_nap_dur = age_baseline_schedule(baby_age_months)
 
+    # Check for an imported AI sleep profile
+    ai_profile = await get_ai_profile(db_path)
+    ai_meta = enrich_ai_profile_meta(ai_profile, now=current)
+
     # 1. Learn actual wake windows & nap durations from the last 5 days
     learned_ww_by_idx: dict[int, list[float]] = {}
     learned_bed_wws: list[float] = []
+    learned_nap_durs_by_idx: dict[int, list[float]] = {}
     learned_nap_durs: list[float] = []
     learned_days = 0
 
@@ -216,6 +277,7 @@ async def get_day_predictions(
             target_date=hist_date,
             settings=settings,
             now=current,
+            require_awake_confirm=False,
         )
         naps = hist["daytime_naps"]
         if not hist["morning_wake_detected"] or not naps:
@@ -230,6 +292,7 @@ async def get_day_predictions(
             dur = float(nap["duration_min"])
             if 15.0 <= dur <= 240.0:
                 learned_nap_durs.append(dur)
+                learned_nap_durs_by_idx.setdefault(idx, []).append(dur)
             prev_wake = nap["end_dt"]
 
         if hist["evening_bedtime_dt"] is not None:
@@ -237,74 +300,94 @@ async def get_day_predictions(
             if 45.0 <= bed_ww <= 420.0:
                 learned_bed_wws.append(bed_ww)
 
-    # Hybrid blending: up to 60% learned weight when 3+ days exist
-    if learned_days > 0:
-        source = "hybrid"
-        weight = min(0.6, 0.2 * learned_days)
-    else:
-        source = "age_baseline"
-        weight = 0.0
-
-    blended_wws: list[int] = []
+    # 2. Local-first baseline (recent 5 days are always the primary focus)
+    local_weight = min(0.75, 0.25 * learned_days) if learned_days > 0 else 0.0
+    local_wws: list[int] = []
     for idx, base_ww in enumerate(baseline_wws):
         is_last = idx == len(baseline_wws) - 1
         samples = learned_bed_wws if is_last else learned_ww_by_idx.get(idx, [])
-        if samples and weight > 0.0:
+        if samples and local_weight > 0.0:
             learned_med = float(statistics.median(samples))
-            blended = int(round((1.0 - weight) * base_ww + weight * learned_med))
+            blended = int(round((1.0 - local_weight) * base_ww + local_weight * learned_med))
         else:
             blended = int(base_ww)
-        blended_wws.append(max(30, blended))
+        local_wws.append(max(30, blended))
 
-    if learned_nap_durs and weight > 0.0:
-        blended_nap_dur = int(
-            round((1.0 - weight) * baseline_nap_dur + weight * float(statistics.median(learned_nap_durs)))
-        )
+    target_nap_count = max(1, len(local_wws) - 1)
+    local_nap_durs: list[int] = []
+    for idx in range(target_nap_count):
+        idx_samples = learned_nap_durs_by_idx.get(idx) or learned_nap_durs
+        if idx_samples and local_weight > 0.0:
+            learned_med_dur = float(statistics.median(idx_samples))
+            blended_d = int(round((1.0 - local_weight) * baseline_nap_dur + local_weight * learned_med_dur))
+        else:
+            blended_d = int(baseline_nap_dur)
+        local_nap_durs.append(max(20, min(180, blended_d)))
+
+    # 2b. Apply AI profile ONLY for significant deviations (>= 15 min) with automatic 14-day fade-out
+    ai_weight = float(ai_meta.get("effective_weight", 0.0)) if ai_profile is not None else 0.0
+    ai_applied_adjustments = 0
+    blended_wws = list(local_wws)
+    blended_nap_durs = list(local_nap_durs)
+    bedtime_earliest_str = "18:15"
+    bedtime_latest_str = "21:00"
+
+    if ai_profile is not None and ai_weight > 0.0:
+        ai_wws = [int(w) for w in ai_profile["wake_windows_min"]]
+        ai_durs = [int(d) for d in ai_profile["nap_durations_min"]]
+
+        # Wake windows: only nudge when |AI - local| >= 15 min
+        for idx, loc_ww in enumerate(local_wws):
+            is_last = idx == len(local_wws) - 1
+            ai_ww = ai_wws[-1] if is_last else ai_wws[min(idx, max(0, len(ai_wws) - 2))]
+            if abs(ai_ww - loc_ww) >= AI_MIN_SIGNIFICANT_DELTA_MIN:
+                nudged = int(round((1.0 - ai_weight) * loc_ww + ai_weight * ai_ww))
+                blended_wws[idx] = max(30, nudged)
+                ai_applied_adjustments += 1
+
+        # Nap durations: only nudge when |AI - local| >= 15 min
+        for idx, loc_dur in enumerate(local_nap_durs):
+            ai_dur = ai_durs[min(idx, len(ai_durs) - 1)]
+            if abs(ai_dur - loc_dur) >= AI_MIN_SIGNIFICANT_DELTA_MIN:
+                nudged_d = int(round((1.0 - ai_weight) * loc_dur + ai_weight * ai_dur))
+                blended_nap_durs[idx] = max(20, min(180, nudged_d))
+                ai_applied_adjustments += 1
+
+        # Apply AI bedtime window bounds only while AI profile has not faded out
+        bedtime_earliest_str = str(ai_profile.get("bedtime_earliest") or "18:15")
+        bedtime_latest_str = str(ai_profile.get("bedtime_latest") or "21:00")
+
+    if ai_profile is not None and ai_weight > 0.0 and ai_applied_adjustments > 0:
+        source = "ai_hybrid" if learned_days > 0 else "ai_profile"
+    elif learned_days > 0:
+        source = "hybrid"
     else:
-        blended_nap_dur = int(baseline_nap_dur)
-    blended_nap_dur = max(25, min(150, blended_nap_dur))
+        source = "age_baseline"
 
-    # 2. Check for currently active manual nap on target_date
+    default_nap_dur = blended_nap_durs[0] if blended_nap_durs else int(baseline_nap_dur)
+
+    # 3. Check for currently active manual nap on target_date
     raw_active = await get_active_nap(db_path)
     active_nap: dict[str, Any] | None = None
     active_nap_id: int | None = None
     active_predicted_end_dt: datetime | None = None
 
+    # First extract today's confirmed structure (excluding active manual nap)
     if raw_active is not None:
-        active_start_dt = datetime.fromisoformat(str(raw_active["start_iso"]))
-        if active_start_dt.date() == target_date:
+        active_start_dt_check = datetime.fromisoformat(str(raw_active["start_iso"]))
+        if active_start_dt_check.date() == target_date:
             active_nap_id = int(raw_active["id"])
-            active_predicted_end_dt = max(
-                current + timedelta(minutes=5),
-                active_start_dt + timedelta(minutes=blended_nap_dur),
-            )
-            elapsed_min = round(max(0.0, (current - active_start_dt).total_seconds() / 60.0), 1)
-            active_nap = {
-                "id": active_nap_id,
-                "manual_nap_id": active_nap_id,
-                "start": active_start_dt.strftime("%Y-%m-%dT%H:%M:%S"),
-                "end": active_predicted_end_dt.strftime("%Y-%m-%dT%H:%M:%S"),
-                "predicted_end": active_predicted_end_dt.strftime("%Y-%m-%dT%H:%M:%S"),
-                "start_offset_min": _offset_from(day_start, active_start_dt),
-                "end_offset_min": _offset_from(day_start, active_predicted_end_dt),
-                "elapsed_min": elapsed_min,
-                "duration_min": round(
-                    (active_predicted_end_dt - active_start_dt).total_seconds() / 60.0, 1
-                ),
-                "status": "active",
-                "is_manual": True,
-                "note": str(raw_active.get("note") or ""),
-            }
 
-    # 3. Extract today's morning wake-up and completed naps
     today_struct = await _extract_day_sleep_structure(
         db_path=db_path,
         target_date=target_date,
         settings=settings,
         now=current,
         active_nap_id=active_nap_id,
+        require_awake_confirm=(target_date == current.date()),
     )
     morning_wake_dt: datetime = today_struct["morning_wake_dt"]
+    pending_sock_nap: dict[str, Any] | None = today_struct.get("pending_sock_nap")
 
     completed_naps: list[dict[str, Any]] = []
     for idx, nap in enumerate(today_struct["daytime_naps"], start=1):
@@ -325,7 +408,33 @@ async def get_day_predictions(
             }
         )
 
-    # 4. Project remaining naps for today (stopping before ~17:30)
+    if active_nap_id is not None and raw_active is not None:
+        active_start_dt = datetime.fromisoformat(str(raw_active["start_iso"]))
+        active_nap_idx = min(len(completed_naps), len(blended_nap_durs) - 1)
+        expected_active_dur = blended_nap_durs[active_nap_idx] if blended_nap_durs else default_nap_dur
+        active_predicted_end_dt = max(
+            current + timedelta(minutes=5),
+            active_start_dt + timedelta(minutes=expected_active_dur),
+        )
+        elapsed_min = round(max(0.0, (current - active_start_dt).total_seconds() / 60.0), 1)
+        active_nap = {
+            "id": active_nap_id,
+            "manual_nap_id": active_nap_id,
+            "start": active_start_dt.strftime("%Y-%m-%dT%H:%M:%S"),
+            "end": active_predicted_end_dt.strftime("%Y-%m-%dT%H:%M:%S"),
+            "predicted_end": active_predicted_end_dt.strftime("%Y-%m-%dT%H:%M:%S"),
+            "start_offset_min": _offset_from(day_start, active_start_dt),
+            "end_offset_min": _offset_from(day_start, active_predicted_end_dt),
+            "elapsed_min": elapsed_min,
+            "duration_min": round(
+                (active_predicted_end_dt - active_start_dt).total_seconds() / 60.0, 1
+            ),
+            "status": "active",
+            "is_manual": True,
+            "note": str(raw_active.get("note") or ""),
+        }
+
+    # 4. Dynamically project remaining naps anchored to the last confirmed wake-up
     if active_predicted_end_dt is not None:
         cursor_wake_dt = active_predicted_end_dt
     elif today_struct["daytime_naps"]:
@@ -334,32 +443,39 @@ async def get_day_predictions(
         cursor_wake_dt = morning_wake_dt
 
     nap_idx = len(completed_naps) + (1 if active_nap is not None else 0)
-    target_nap_count = max(1, len(blended_wws) - 1)
     nap_start_cutoff = datetime(target_date.year, target_date.month, target_date.day, 17, 30, 0)
     nap_end_cap = datetime(target_date.year, target_date.month, target_date.day, 18, 0, 0)
 
     predicted_naps: list[dict[str, Any]] = []
     while nap_idx < target_nap_count:
         ww_min = blended_wws[min(nap_idx, len(blended_wws) - 2)]
+        nap_dur_min = blended_nap_durs[min(nap_idx, len(blended_nap_durs) - 1)]
         next_start = cursor_wake_dt + timedelta(minutes=ww_min)
-
-        if (
-            target_date == current.date()
-            and active_nap is None
-            and next_start < current
-        ):
-            next_start = current + timedelta(minutes=5)
 
         if next_start >= nap_start_cutoff:
             break
 
-        next_end = min(next_start + timedelta(minutes=blended_nap_dur), nap_end_cap)
+        next_end = min(next_start + timedelta(minutes=nap_dur_min), nap_end_cap)
         dur_min = round((next_end - next_start).total_seconds() / 60.0, 1)
         if dur_min < MIN_NAP_DURATION_MIN:
             break
 
-        base_conf = 0.85 if source == "hybrid" else 0.70
-        confidence = round(max(0.45, base_conf - 0.08 * len(predicted_naps)), 2)
+        is_overdue = bool(
+            target_date == current.date()
+            and active_nap is None
+            and next_start < current
+        )
+        overdue_min = (
+            round((current - next_start).total_seconds() / 60.0, 1) if is_overdue else 0.0
+        )
+
+        if source in {"ai_hybrid", "ai_profile"}:
+            base_conf = 0.92
+        elif source == "hybrid":
+            base_conf = 0.85
+        else:
+            base_conf = 0.70
+        confidence = round(max(0.45, base_conf - 0.07 * len(predicted_naps)), 2)
 
         predicted_naps.append(
             {
@@ -371,6 +487,8 @@ async def get_day_predictions(
                 "end_offset_min": _offset_from(day_start, next_end),
                 "duration_min": dur_min,
                 "status": "predicted",
+                "is_overdue": is_overdue,
+                "overdue_min": overdue_min,
                 "is_manual": False,
                 "manual_nap_id": None,
                 "note": "",
@@ -380,11 +498,14 @@ async def get_day_predictions(
         cursor_wake_dt = next_end
         nap_idx += 1
 
-    # 5. Project bedtime (realistic window: 18:15 – 21:00)
+    # 5. Project bedtime within realistic window (AI profile window or 18:15 – 21:00)
     bed_ww = blended_wws[-1]
     raw_bedtime = cursor_wake_dt + timedelta(minutes=bed_ww)
-    min_bedtime = datetime(target_date.year, target_date.month, target_date.day, 18, 15, 0)
-    max_bedtime = datetime(target_date.year, target_date.month, target_date.day, 21, 0, 0)
+    min_bedtime = _parse_hhmm_on_date(target_date, bedtime_earliest_str, 18, 15)
+    max_bedtime = _parse_hhmm_on_date(target_date, bedtime_latest_str, 21, 0)
+    if max_bedtime <= min_bedtime:
+        min_bedtime = datetime(target_date.year, target_date.month, target_date.day, 18, 15, 0)
+        max_bedtime = datetime(target_date.year, target_date.month, target_date.day, 21, 0, 0)
     bedtime_dt = max(min_bedtime, min(max_bedtime, raw_bedtime))
 
     predicted_bedtime = {
@@ -403,6 +524,11 @@ async def get_day_predictions(
         "morning_wake": morning_wake_dt.strftime("%Y-%m-%dT%H:%M:%S"),
         "source": source,
         "learned_days": learned_days,
+        "blended_wake_windows_min": blended_wws,
+        "blended_nap_durations_min": blended_nap_durs,
+        "ai_applied_adjustments": ai_applied_adjustments,
+        "ai_profile": ai_meta,
+        "pending_sock_nap": pending_sock_nap,
         "active_nap": active_nap,
         "completed_naps": completed_naps,
         "predicted_naps": predicted_naps,

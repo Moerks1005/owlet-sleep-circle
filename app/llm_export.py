@@ -7,7 +7,8 @@ import json
 from pathlib import Path
 from typing import Any
 
-from app.database import get_reading_epoch_bounds, get_settings
+from app.ai_profile import AI_PROFILE_SCHEMA
+from app.database import get_ai_profile, get_reading_epoch_bounds, get_settings
 from app.prediction import (
     _extract_day_sleep_structure,
     calculate_age_months,
@@ -97,6 +98,25 @@ def _build_prompt_markdown(
         "eine Schlafregression, Übermüdung oder Unterforderung hindeuten könnten.",
         "3. **Konkrete Empfehlungen:** Gib 3–5 praxisnahe, sanfte Tipps für die nächsten Tage "
         "(keine medizinische Diagnose, sondern alltagstaugliche Orientierung für Eltern).",
+        "4. **Rückimport-JSON für die App (wichtig!):** Beende deine Antwort unbedingt mit "
+        "genau einem ```json Codeblock im folgenden Format, damit die App deine berechneten "
+        "Wachfenster und Nickerchen-Dauern direkt für künftige Vorhersagen übernehmen kann:",
+        "```json",
+        "{",
+        f'  "schema": "{AI_PROFILE_SCHEMA}",',
+        f'  "generated_date": "{anonymized_data["generated_date"]}",',
+        '  "nap_count": 3,',
+        '  "wake_windows_min": [120, 140, 155, 175],',
+        '  "nap_durations_min": [50, 75, 40],',
+        '  "bedtime_earliest": "18:30",',
+        '  "bedtime_latest": "20:15",',
+        '  "summary": "Kurze Zusammenfassung der optimalen Schlafstruktur (1–2 Sätze).",',
+        '  "tips": ["Praxistipp 1", "Praxistipp 2", "Praxistipp 3"]',
+        "}",
+        "```",
+        "*(Hinweis zu den Feldern: `wake_windows_min` enthält `nap_count + 1` Werte in Minuten: "
+        "Morgen→1. Nickerchen, zwischen den Nickerchen, letztes Nickerchen→Bettzeit. "
+        "`nap_durations_min` enthält `nap_count` individuelle Nickerchen-Dauern in Minuten.)*",
         "",
         "## Tagesübersicht",
         "| Datum | Gesamtschlaf | Nachtschlaf | Aufgestanden | Bettzeit | Nickerchen (Dauer) | Wachfenster (Min.) | Nächtl. Aufwachen (18–08 Uhr) | Längste Phase | Ø Puls / Min. SpO₂ |",
@@ -226,6 +246,7 @@ async def build_llm_export(
             wake_min_duration_min=wake_min_duration_min,
             wake_sensitivity=wake_sensitivity,
             now=current,
+            include_timeseries=False,
         )
         night_win = await get_window_analysis(
             db_path=db_path,
@@ -237,6 +258,7 @@ async def build_llm_export(
             wake_min_duration_min=wake_min_duration_min,
             wake_sensitivity=wake_sensitivity,
             now=current,
+            include_timeseries=False,
         )
 
         day_summary = day24["summary"]
@@ -348,6 +370,7 @@ async def build_llm_export(
         "predicted_bedtime": _fmt_hhmm((pred_raw.get("predicted_bedtime") or {}).get("start")),
     }
 
+    active_ai = await get_ai_profile(db_path)
     anonymized_data: dict[str, Any] = {
         "schema": "owlet-schlafkreis-llm-export-v1",
         "anonymized": True,
@@ -364,6 +387,18 @@ async def build_llm_export(
             "to_date": exported_days[-1]["date"] if exported_days else today.isoformat(),
         },
         "current_prediction": current_prediction,
+        "active_ai_profile": (
+            {
+                "nap_count": active_ai["nap_count"],
+                "wake_windows_min": active_ai["wake_windows_min"],
+                "nap_durations_min": active_ai["nap_durations_min"],
+                "bedtime_earliest": active_ai.get("bedtime_earliest"),
+                "bedtime_latest": active_ai.get("bedtime_latest"),
+                "imported_at": active_ai.get("imported_at"),
+            }
+            if active_ai
+            else None
+        ),
         "days": exported_days,
     }
 

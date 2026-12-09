@@ -926,6 +926,169 @@ def test_ai_profile_threshold_and_automatic_14day_fadeout(tmp_path: Path) -> Non
     asyncio.run(scenario())
 
 
+def test_predictions_recalculate_endpoint(client: TestClient) -> None:
+    resp = client.post("/api/predictions/recalculate")
+    assert resp.status_code == 200
+    data = resp.json()
+    assert data["recalculated"] is True
+    assert isinstance(data.get("recalculated_at"), str)
+    assert "predicted_naps" in data
+    assert "predicted_bedtime" in data
+    assert "sleep_cycles" in data
+
+    bad = client.post("/api/predictions/recalculate", params={"date": "not-a-date"})
+    assert bad.status_code == 400
 
 
+def test_contiguous_sleep_and_wake_phase_counting(tmp_path: Path) -> None:
+    import asyncio
+    from app.database import create_manual_nap, init_db, insert_readings_bulk, save_settings
+    from app.prediction import get_day_predictions
+    from app.sleep_analysis import analyze_readings, get_window_analysis
 
+    db_path = tmp_path / "phase_counting.db"
+    target = date(2026, 6, 22)
+
+    def make_readings(start_dt: datetime, end_dt: datetime, state: str) -> list[dict]:
+        rows = []
+        t = start_dt
+        while t < end_dt:
+            is_off = state == "offline"
+            rows.append(
+                {
+                    "timestamp": t.strftime("%Y-%m-%dT%H:%M:%S"),
+                    "epoch": int(t.timestamp()),
+                    "heart_rate": None if is_off else (146 if state == "awake" else 116),
+                    "oxygen": None if is_off else 98,
+                    "movement": 0 if is_off else (30 if state == "awake" else 2),
+                    "sleep_state": state,
+                    "sock_disconnected": 1 if is_off else 0,
+                    "is_demo": 0,
+                }
+            )
+            t += timedelta(minutes=1)
+        return rows
+
+    async def scenario() -> None:
+        await init_db(db_path)
+        await save_settings(db_path, {"baby_birthdate": "2025-12-22", "demo_mode": False})
+
+        # Morning wake at 07:00, then awake 07:00-09:00 (offline),
+        # 09:00-10:00 manual nap (no sock), immediately followed by 10:00-10:30 sock sleep!
+        rows = (
+            make_readings(datetime(2026, 6, 22, 4, 0), datetime(2026, 6, 22, 7, 0), "deep")
+            + make_readings(datetime(2026, 6, 22, 7, 0), datetime(2026, 6, 22, 9, 0), "offline")
+            + make_readings(datetime(2026, 6, 22, 10, 0), datetime(2026, 6, 22, 10, 30), "light")
+            + make_readings(datetime(2026, 6, 22, 10, 30), datetime(2026, 6, 22, 11, 0), "offline")
+        )
+        await insert_readings_bulk(db_path, rows)
+        await create_manual_nap(
+            db_path,
+            start_iso="2026-06-22T09:00:00",
+            end_iso="2026-06-22T10:00:00",
+            note="Ohne Socke",
+        )
+
+        # Predictions must count 09:00-10:00 (no sock) + 10:00-10:30 (sock) as ONE single nap
+        pred = await get_day_predictions(
+            db_path, date_str=target.isoformat(), now=datetime(2026, 6, 22, 11, 0)
+        )
+        assert len(pred["completed_naps"]) == 1
+        assert pred["completed_naps"][0]["start"] == "2026-06-22T09:00:00"
+        assert pred["completed_naps"][0]["end"] == "2026-06-22T10:30:00"
+        assert pred["completed_naps"][0]["duration_min"] == 90.0
+
+        # Window analysis summary must count 2 contiguous sleep phases (morning night + 09:00-10:30 nap)
+        win = await get_window_analysis(
+            db_path,
+            mode="day24",
+            date_str=target.isoformat(),
+            now=datetime(2026, 6, 22, 11, 0),
+        )
+        assert win["summary"]["sleep_phase_count"] == 2
+
+    asyncio.run(scenario())
+
+    # Also verify contiguous wake phases (offline across 08:00 + sock-worn awake immediately after) = 1 wake phase
+    wake_readings = (
+        make_readings(datetime(2026, 6, 22, 7, 30), datetime(2026, 6, 22, 8, 30), "offline")
+        + make_readings(datetime(2026, 6, 22, 8, 30), datetime(2026, 6, 22, 8, 50), "awake")
+    )
+    wake_res = analyze_readings(
+        readings=wake_readings,
+        mode="day24",
+        date_str=target.isoformat(),
+        now=datetime(2026, 6, 22, 12, 0),
+    )
+    assert wake_res["summary"]["wake_count"] == 1
+
+
+def test_sleep_cycles_analysis_and_next_transition(tmp_path: Path) -> None:
+    import asyncio
+    from app.database import init_db, insert_readings_bulk, save_settings
+    from app.prediction import get_day_predictions
+    from app.sleep_analysis import analyze_readings
+
+    db_path = tmp_path / "cycles.db"
+    target = date(2026, 6, 25)
+
+    def make_readings(start_dt: datetime, end_dt: datetime, state: str) -> list[dict]:
+        rows = []
+        t = start_dt
+        while t < end_dt:
+            rows.append(
+                {
+                    "timestamp": t.strftime("%Y-%m-%dT%H:%M:%S"),
+                    "epoch": int(t.timestamp()),
+                    "heart_rate": 115 if state == "deep" else 124,
+                    "oxygen": 98,
+                    "movement": 1 if state == "deep" else 4,
+                    "sleep_state": state,
+                    "sock_disconnected": 0,
+                    "is_demo": 0,
+                }
+            )
+            t += timedelta(minutes=1)
+        return rows
+
+    # Two historical cycles of 25m deep + 20m light, plus currently 22m into a deep phase
+    rows = (
+        make_readings(datetime(2026, 6, 25, 0, 0), datetime(2026, 6, 25, 0, 25), "deep")
+        + make_readings(datetime(2026, 6, 25, 0, 25), datetime(2026, 6, 25, 0, 45), "light")
+        + make_readings(datetime(2026, 6, 25, 0, 45), datetime(2026, 6, 25, 1, 10), "deep")
+        + make_readings(datetime(2026, 6, 25, 1, 10), datetime(2026, 6, 25, 1, 30), "light")
+        + make_readings(datetime(2026, 6, 25, 1, 30), datetime(2026, 6, 25, 1, 52), "deep")
+    )
+
+    win_res = analyze_readings(
+        readings=rows,
+        mode="day24",
+        date_str=target.isoformat(),
+        now=datetime(2026, 6, 25, 1, 52),
+    )
+    sc_win = win_res["sleep_cycles"]
+    assert sc_win["avg_deep_min"] is not None
+    assert sc_win["avg_light_min"] == 20.0
+    assert sc_win["transitions_count"] == 4
+
+    async def scenario() -> None:
+        await init_db(db_path)
+        await save_settings(db_path, {"demo_mode": False})
+        await insert_readings_bulk(db_path, rows)
+
+        pred = await get_day_predictions(
+            db_path, date_str=target.isoformat(), now=datetime(2026, 6, 25, 1, 52)
+        )
+        sc = pred["sleep_cycles"]
+        assert sc["is_sleeping_with_sock"] is True
+        assert sc["current_phase"] == "deep"
+        assert sc["next_phase"] == "light"
+        assert sc["avg_deep_min"] == 25.0
+        assert sc["avg_light_min"] == 20.0
+        assert sc["avg_cycle_min"] == 45.0
+        assert sc["next_transition_at"] == "2026-06-25T01:55:00"
+        assert sc["next_transition_in_min"] == 3.0
+        assert sc["wake_risk"] == "high"
+        assert len(sc["upcoming_transitions"]) == 3
+
+    asyncio.run(scenario())

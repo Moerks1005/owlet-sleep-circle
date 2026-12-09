@@ -52,7 +52,8 @@ def _merge_sleep_episodes(
 
     Non-manual sleep segments separated by less than `max_gap_sec` (default 10 min)
     are merged into a single sleep episode so brief arousals do not prematurely split
-    a nap or trigger a recalculation.
+    a nap or trigger a recalculation. Contiguous or overlapping manual and sock
+    segments (gap <= 60s) are also merged into one continuous sleep episode.
     """
     episodes: list[dict[str, Any]] = []
     for seg in segments:
@@ -67,17 +68,28 @@ def _merge_sleep_episodes(
         manual_nap_id = seg.get("manual_nap_id")
         note = str(seg.get("note") or "")
 
-        if (
-            episodes
-            and not episodes[-1]["is_manual"]
-            and not is_manual
-            and (start_dt - episodes[-1]["end_dt"]).total_seconds() < max_gap_sec
-        ):
+        should_merge = False
+        if episodes:
+            gap_sec = (start_dt - episodes[-1]["end_dt"]).total_seconds()
+            if not episodes[-1]["is_manual"] and not is_manual:
+                should_merge = gap_sec < max_gap_sec
+            else:
+                # Contiguous or overlapping (e.g. 9:00-10:00 no-sock + 10:00-10:30 sock)
+                should_merge = gap_sec <= 60.0
+
+        if should_merge:
             if end_dt > episodes[-1]["end_dt"]:
                 episodes[-1]["end_dt"] = end_dt
+                episodes[-1]["last_is_manual"] = is_manual
             episodes[-1]["duration_min"] = round(
                 (episodes[-1]["end_dt"] - episodes[-1]["start_dt"]).total_seconds() / 60.0, 1
             )
+            episodes[-1]["has_sock"] = episodes[-1].get("has_sock", False) or (not is_manual)
+            episodes[-1]["is_manual"] = episodes[-1]["is_manual"] or is_manual
+            if episodes[-1].get("manual_nap_id") is None and manual_nap_id is not None:
+                episodes[-1]["manual_nap_id"] = manual_nap_id
+            if not episodes[-1].get("note") and note:
+                episodes[-1]["note"] = note
         else:
             episodes.append(
                 {
@@ -85,6 +97,8 @@ def _merge_sleep_episodes(
                     "end_dt": end_dt,
                     "duration_min": round((end_dt - start_dt).total_seconds() / 60.0, 1),
                     "is_manual": is_manual,
+                    "has_sock": not is_manual,
+                    "last_is_manual": is_manual,
                     "manual_nap_id": manual_nap_id,
                     "note": note,
                 }
@@ -99,6 +113,7 @@ async def _extract_day_sleep_structure(
     now: datetime,
     active_nap_id: int | None = None,
     require_awake_confirm: bool = False,
+    use_cache: bool = True,
 ) -> dict[str, Any]:
     """Extract morning wake-up, daytime naps, and evening bedtime for a calendar date.
 
@@ -120,9 +135,11 @@ async def _extract_day_sleep_structure(
         wake_sensitivity=str(settings.get("wake_sensitivity", "balanced")),
         now=now,
         include_timeseries=False,
+        use_cache=use_cache,
     )
+    segments = analysis.get("segments", [])
     episodes = _merge_sleep_episodes(
-        analysis.get("segments", []),
+        segments,
         max_gap_sec=MIN_AWAKE_CONFIRM_MIN * 60.0,
     )
     nb = analysis.get("night_boundary") or {}
@@ -146,7 +163,7 @@ async def _extract_day_sleep_structure(
 
     if morning_wake_dt is None:
         for ep in episodes:
-            if ep["is_manual"]:
+            if ep["is_manual"] and not ep.get("has_sock", False):
                 continue
             if ep["start_dt"] >= day_1000:
                 break
@@ -198,7 +215,7 @@ async def _extract_day_sleep_structure(
     if require_awake_confirm and target_date == now.date():
         confirm_sec = MIN_AWAKE_CONFIRM_MIN * 60.0
         for idx, ep in enumerate(candidate_naps):
-            if ep["is_manual"]:
+            if ep.get("last_is_manual", ep["is_manual"]):
                 # Manual naps take effect immediately upon saving/stopping
                 daytime_naps.append(ep)
                 continue
@@ -224,6 +241,7 @@ async def _extract_day_sleep_structure(
         "daytime_naps": daytime_naps,
         "pending_sock_nap": pending_sock_nap,
         "evening_bedtime_dt": evening_bedtime_dt,
+        "segments": segments,
     }
 
 
@@ -244,6 +262,7 @@ async def get_day_predictions(
     db_path: Path | str,
     date_str: str | None = None,
     now: datetime | None = None,
+    use_cache: bool = True,
 ) -> dict[str, Any]:
     """Compute dynamic hybrid / AI-calibrated nap and bedtime predictions for a calendar day."""
     current = now or datetime.now()
@@ -263,12 +282,14 @@ async def get_day_predictions(
     ai_profile = await get_ai_profile(db_path)
     ai_meta = enrich_ai_profile_meta(ai_profile, now=current)
 
-    # 1. Learn actual wake windows & nap durations from the last 5 days
+    # 1. Learn actual wake windows & nap durations (and sleep cycle phases) from the last 5 days
     learned_ww_by_idx: dict[int, list[float]] = {}
     learned_bed_wws: list[float] = []
     learned_nap_durs_by_idx: dict[int, list[float]] = {}
     learned_nap_durs: list[float] = []
     learned_days = 0
+    hist_deep_durs: list[float] = []
+    hist_light_durs: list[float] = []
 
     for days_ago in range(1, 6):
         hist_date = target_date - timedelta(days=days_ago)
@@ -278,7 +299,20 @@ async def get_day_predictions(
             settings=settings,
             now=current,
             require_awake_confirm=False,
+            use_cache=use_cache,
         )
+        for seg in hist.get("segments", []):
+            if (
+                seg.get("state") in {"deep", "light"}
+                and not seg.get("is_manual", False)
+                and seg.get("sock_worn", True)
+                and float(seg.get("duration_min", 0.0)) >= 2.0
+            ):
+                if seg["state"] == "deep":
+                    hist_deep_durs.append(float(seg["duration_min"]))
+                else:
+                    hist_light_durs.append(float(seg["duration_min"]))
+
         naps = hist["daytime_naps"]
         if not hist["morning_wake_detected"] or not naps:
             continue
@@ -385,6 +419,7 @@ async def get_day_predictions(
         now=current,
         active_nap_id=active_nap_id,
         require_awake_confirm=(target_date == current.date()),
+        use_cache=use_cache,
     )
     morning_wake_dt: datetime = today_struct["morning_wake_dt"]
     pending_sock_nap: dict[str, Any] | None = today_struct.get("pending_sock_nap")
@@ -518,6 +553,130 @@ async def get_day_predictions(
         "label": f"Bettzeit (~{bedtime_dt.strftime('%H:%M')})",
     }
 
+    # 6. Sleep cycle analysis (deep & light average durations + next phase transition / wake risk)
+    today_segments = today_struct.get("segments", [])
+    active_sock_seg: dict[str, Any] | None = None
+    if target_date == current.date() and today_segments:
+        last_seg = today_segments[-1]
+        if (
+            last_seg.get("state") in {"deep", "light"}
+            and not last_seg.get("is_manual", False)
+            and last_seg.get("sock_worn", True)
+        ):
+            last_end_dt = datetime.fromisoformat(str(last_seg["end"]))
+            if (current - last_end_dt).total_seconds() <= 300:
+                active_sock_seg = last_seg
+
+    all_deep_durs = list(hist_deep_durs)
+    all_light_durs = list(hist_light_durs)
+    for seg in today_segments:
+        if active_sock_seg is not None and seg is active_sock_seg:
+            continue
+        if (
+            seg.get("state") in {"deep", "light"}
+            and not seg.get("is_manual", False)
+            and seg.get("sock_worn", True)
+            and float(seg.get("duration_min", 0.0)) >= 2.0
+        ):
+            if seg["state"] == "deep":
+                all_deep_durs.append(float(seg["duration_min"]))
+            else:
+                all_light_durs.append(float(seg["duration_min"]))
+
+    avg_deep_min = round(sum(all_deep_durs) / len(all_deep_durs), 1) if all_deep_durs else None
+    avg_light_min = round(sum(all_light_durs) / len(all_light_durs), 1) if all_light_durs else None
+    avg_cycle_min = (
+        round(avg_deep_min + avg_light_min, 1)
+        if (avg_deep_min is not None and avg_light_min is not None)
+        else None
+    )
+
+    # Fallback durations for live estimation if no historical phases exist yet
+    est_deep_dur = avg_deep_min if avg_deep_min is not None else 25.0
+    est_light_dur = avg_light_min if avg_light_min is not None else 20.0
+
+    sleep_cycles: dict[str, Any] = {
+        "avg_deep_min": avg_deep_min,
+        "avg_light_min": avg_light_min,
+        "avg_cycle_min": avg_cycle_min,
+        "deep_sample_count": len(all_deep_durs),
+        "light_sample_count": len(all_light_durs),
+        "is_sleeping_with_sock": active_sock_seg is not None,
+        "current_phase": None,
+        "current_phase_label": None,
+        "current_phase_start": None,
+        "current_phase_elapsed_min": None,
+        "expected_phase_duration_min": None,
+        "next_phase": None,
+        "next_phase_label": None,
+        "next_transition_at": None,
+        "next_transition_in_min": None,
+        "wake_risk": None,
+        "wake_risk_label": None,
+        "upcoming_transitions": [],
+    }
+
+    if active_sock_seg is not None:
+        cur_state = str(active_sock_seg["state"])
+        phase_start_dt = datetime.fromisoformat(str(active_sock_seg["start"]))
+        elapsed_min = round(max(0.0, (current - phase_start_dt).total_seconds() / 60.0), 1)
+        expected_dur = est_deep_dur if cur_state == "deep" else est_light_dur
+        next_trans_dt = phase_start_dt + timedelta(minutes=expected_dur)
+        remaining_min = round((next_trans_dt - current).total_seconds() / 60.0, 1)
+        nxt_state = "light" if cur_state == "deep" else "deep"
+
+        if remaining_min <= 5.0:
+            wake_risk = "high"
+            wake_risk_label = "Hoch (Phasenwechsel steht an)"
+        elif remaining_min <= 10.0 or cur_state == "light":
+            wake_risk = "medium"
+            wake_risk_label = "Mittel"
+        else:
+            wake_risk = "low"
+            wake_risk_label = "Niedrig (stabiler Tiefschlaf)"
+
+        upcoming_transitions: list[dict[str, Any]] = []
+        cursor_dt = max(current, next_trans_dt) if remaining_min < 0 else next_trans_dt
+        sim_state = nxt_state
+        for step in range(3):
+            if step == 0:
+                t_dt = next_trans_dt
+                from_s = cur_state
+                to_s = nxt_state
+            else:
+                dur = est_deep_dur if sim_state == "deep" else est_light_dur
+                t_dt = cursor_dt + timedelta(minutes=dur)
+                from_s = sim_state
+                to_s = "light" if sim_state == "deep" else "deep"
+                cursor_dt = t_dt
+                sim_state = to_s
+            upcoming_transitions.append(
+                {
+                    "at": t_dt.strftime("%Y-%m-%dT%H:%M:%S"),
+                    "in_min": round((t_dt - current).total_seconds() / 60.0, 1),
+                    "from_phase": from_s,
+                    "to_phase": to_s,
+                    "to_phase_label": "Leichter Schlaf" if to_s == "light" else "Tiefschlaf",
+                }
+            )
+
+        sleep_cycles.update(
+            {
+                "current_phase": cur_state,
+                "current_phase_label": "Tiefschlaf" if cur_state == "deep" else "Leichter Schlaf",
+                "current_phase_start": phase_start_dt.strftime("%Y-%m-%dT%H:%M:%S"),
+                "current_phase_elapsed_min": elapsed_min,
+                "expected_phase_duration_min": expected_dur,
+                "next_phase": nxt_state,
+                "next_phase_label": "Leichter Schlaf" if nxt_state == "light" else "Tiefschlaf",
+                "next_transition_at": next_trans_dt.strftime("%Y-%m-%dT%H:%M:%S"),
+                "next_transition_in_min": remaining_min,
+                "wake_risk": wake_risk,
+                "wake_risk_label": wake_risk_label,
+                "upcoming_transitions": upcoming_transitions,
+            }
+        )
+
     return {
         "date": target_date.isoformat(),
         "baby_age_months": baby_age_months,
@@ -533,4 +692,5 @@ async def get_day_predictions(
         "completed_naps": completed_naps,
         "predicted_naps": predicted_naps,
         "predicted_bedtime": predicted_bedtime,
+        "sleep_cycles": sleep_cycles,
     }

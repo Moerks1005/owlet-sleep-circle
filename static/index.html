@@ -319,9 +319,13 @@
             <button type="button" id="add-nap-btn" class="btn-add-nap" title="Manuelles Nickerchen eintragen">
               + Nickerchen
             </button>
+            <button type="button" id="recalculate-predictions-btn" class="btn-add-nap btn-recalc-pred" title="Nickerchen- und Nachtschlaf-Prognose auf Wunsch neu berechnen">
+              ↻ Neu berechnen
+            </button>
           </div>
 
           <div id="dayplan-ai-banner" class="dayplan-ai-banner hidden"></div>
+          <div id="dayplan-cycle-banner" class="dayplan-cycle-banner hidden" aria-live="polite"></div>
 
           <div id="dayplan-timeline" class="dayplan-timeline" role="list">
             <div class="empty-state">Lade Tagesplan…</div>
@@ -377,6 +381,35 @@
                 <div id="bar-offline" class="sleep-bar-seg seg-offline" style="width: 0%"></div>
               </div>
             </div>
+          </section>
+
+          <!-- Sleep Cycles Analysis Card -->
+          <section id="sleep-cycles-card" class="card sleep-cycles-card" aria-label="Schlafzyklen-Analyse">
+            <div class="card-header">
+              <h2 class="card-title">Schlafzyklen</h2>
+              <span id="cycle-sample-meta" class="card-subtitle mono">Tief- &amp; Leichtschlaf</span>
+            </div>
+
+            <div class="kpi-grid">
+              <div class="kpi-tile">
+                <span class="kpi-label">Ø Tiefschlaf-Phase</span>
+                <strong id="cycle-avg-deep" class="kpi-value mono">--</strong>
+              </div>
+              <div class="kpi-tile">
+                <span class="kpi-label">Ø Leichtschlaf-Phase</span>
+                <strong id="cycle-avg-light" class="kpi-value mono">--</strong>
+              </div>
+              <div class="kpi-tile">
+                <span class="kpi-label">Ø Zyklus-Dauer</span>
+                <strong id="cycle-avg-total" class="kpi-value mono">--</strong>
+              </div>
+              <div class="kpi-tile">
+                <span class="kpi-label">Phasenwechsel (Fenster)</span>
+                <strong id="cycle-transitions" class="kpi-value mono">--</strong>
+              </div>
+            </div>
+
+            <div id="cycle-live-box" class="cycle-live-box hidden" aria-live="polite"></div>
           </section>
 
           <!-- Wake Events & Manual Corrections Card -->

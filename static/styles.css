@@ -2878,5 +2878,104 @@ button {
   gap: 3px;
 }
 
+/* Recalculate Predictions Button */
+.btn-recalc-pred {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+
+.btn-recalc-pred.is-busy {
+  opacity: 0.7;
+  cursor: wait;
+}
+
+.btn-recalc-pred.is-done {
+  border-color: rgba(79, 209, 197, 0.55);
+  color: var(--ok-text);
+}
+
+/* Sleep Cycle Analysis & Next Phase Transition */
+.dayplan-cycle-banner,
+.cycle-live-box {
+  margin-top: 10px;
+  padding: 10px 12px;
+  border-radius: 13px;
+  background: var(--bg-surface-elevated);
+  border: 1px solid var(--border-subtle);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  font-size: 0.82rem;
+}
+
+.dayplan-cycle-banner {
+  margin-top: 0;
+  margin-bottom: 10px;
+}
+
+.cycle-banner-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.cycle-banner-title {
+  font-weight: 700;
+  color: var(--text-primary);
+}
+
+.cycle-risk-pill {
+  font-size: 0.72rem;
+  font-weight: 600;
+  padding: 2px 8px;
+  border-radius: var(--radius-pill);
+  border: 1px solid var(--border-subtle);
+}
+
+.cycle-risk-low {
+  background: rgba(56, 163, 165, 0.14);
+  border-color: rgba(79, 209, 197, 0.35);
+  color: var(--ok-text);
+}
+
+.cycle-risk-medium {
+  background: var(--warn-bg);
+  border-color: var(--warn-border);
+  color: var(--warn-text);
+}
+
+.cycle-risk-high {
+  background: rgba(245, 101, 101, 0.16);
+  border-color: rgba(245, 101, 101, 0.45);
+  color: #feb2b2;
+}
+
+[data-theme="light"] .cycle-risk-high {
+  color: #c53030;
+}
+
+.cycle-banner-meta {
+  color: var(--text-secondary);
+  line-height: 1.4;
+}
+
+.cycle-upcoming-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.cycle-step-chip {
+  font-size: 0.72rem;
+  padding: 2px 8px;
+  border-radius: var(--radius-pill);
+  background: var(--bg-surface);
+  border: 1px solid var(--border-subtle);
+  color: var(--text-secondary);
+}
+
 
 

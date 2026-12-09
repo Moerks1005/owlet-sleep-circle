@@ -369,6 +369,24 @@ def create_app(db_path: Path | str | None = None) -> FastAPI:
                 ) from exc
         return await get_day_predictions(resolved_db, date_str=date_param)
 
+    @application.post("/api/predictions/recalculate")
+    async def api_recalculate_predictions(
+        date_param: str | None = Query(default=None, alias="date"),
+    ) -> dict[str, Any]:
+        if date_param is not None:
+            try:
+                date.fromisoformat(date_param)
+            except ValueError as exc:
+                raise HTTPException(
+                    status_code=400,
+                    detail="Ungültiges Datumsformat. Erwartet: YYYY-MM-DD.",
+                ) from exc
+        invalidate_cache(resolved_db)
+        result = await get_day_predictions(resolved_db, date_str=date_param, use_cache=False)
+        result["recalculated"] = True
+        result["recalculated_at"] = datetime.now().strftime("%Y-%m-%dT%H:%M:%S")
+        return result
+
     @application.get("/api/export/llm")
     async def api_export_llm(
         days: int = Query(default=14, ge=0, le=90),

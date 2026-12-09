@@ -47,7 +47,8 @@
     predAbortCtrl: null,
     daysAbortCtrl: null,
     dirtyTabs: { phases: false, charts: false },
-    lastLiveState: null
+    lastLiveState: null,
+    confirmedPendingEnd: null
   };
 
   // =========================================================================
@@ -125,7 +126,9 @@
     napTimerBtn: document.getElementById('nap-timer-btn'),
     napTimerLabel: document.getElementById('nap-timer-label'),
     addNapBtn: document.getElementById('add-nap-btn'),
+    recalculatePredictionsBtn: document.getElementById('recalculate-predictions-btn'),
     dayplanAiBanner: document.getElementById('dayplan-ai-banner'),
+    dayplanCycleBanner: document.getElementById('dayplan-cycle-banner'),
     dayplanTimeline: document.getElementById('dayplan-timeline'),
     dayplanLlmBtn: document.getElementById('dayplan-llm-btn'),
 
@@ -139,6 +142,13 @@
     barAwake: document.getElementById('bar-awake'),
     barAwakeNosock: document.getElementById('bar-awake-nosock'),
     barOffline: document.getElementById('bar-offline'),
+
+    cycleSampleMeta: document.getElementById('cycle-sample-meta'),
+    cycleAvgDeep: document.getElementById('cycle-avg-deep'),
+    cycleAvgLight: document.getElementById('cycle-avg-light'),
+    cycleAvgTotal: document.getElementById('cycle-avg-total'),
+    cycleTransitions: document.getElementById('cycle-transitions'),
+    cycleLiveBox: document.getElementById('cycle-live-box'),
 
     wakeCountBadge: document.getElementById('wake-count-badge'),
     wakeEventsList: document.getElementById('wake-events-list'),
@@ -531,7 +541,18 @@
 
     // If live sleep state transitioned (e.g. sleep -> awake), refresh predictions gently
     if (appState.lastLiveState !== null && appState.lastLiveState !== state) {
+      appState.confirmedPendingEnd = null;
       fetchPredictions();
+    } else if (
+      state === 'awake' &&
+      appState.predictions &&
+      appState.predictions.pending_sock_nap &&
+      Number(data.state_duration_sec || 0) >= 600 &&
+      appState.confirmedPendingEnd !== appState.predictions.pending_sock_nap.end
+    ) {
+      // Permanent wake-up (>= 10 min awake): trigger automatic recalculation immediately
+      appState.confirmedPendingEnd = appState.predictions.pending_sock_nap.end;
+      refreshAfterMutation({ preserveSelection: true });
     }
     appState.lastLiveState = state;
   }
@@ -752,7 +773,7 @@
     }
   }
 
-  async function fetchPredictions() {
+  async function fetchPredictions({ force = false } = {}) {
     if (appState.predAbortCtrl) {
       appState.predAbortCtrl.abort();
     }
@@ -761,20 +782,69 @@
 
     try {
       const targetDate = getPredictionDate();
-      const data = await apiFetch(`/api/predictions?date=${encodeURIComponent(targetDate)}`, {
+      const url = force
+        ? `/api/predictions/recalculate?date=${encodeURIComponent(targetDate)}`
+        : `/api/predictions?date=${encodeURIComponent(targetDate)}`;
+      const data = await apiFetch(url, {
+        method: force ? 'POST' : 'GET',
         signal: ctrl.signal
       });
       if (ctrl.signal.aborted) return;
       appState.predictions = data;
       renderDayPlan();
-      if (appState.windowData && (appState.mode === 'day24' || appState.activeTab === 'circle')) {
-        renderSleepCircle(appState.windowData);
-        renderCenterReadout(appState.windowData);
+      if (appState.windowData) {
+        if (appState.activeTab === 'phases') {
+          renderSummary(appState.windowData);
+        } else {
+          appState.dirtyTabs.phases = true;
+        }
+        if (appState.mode === 'day24' || appState.activeTab === 'circle') {
+          renderSleepCircle(appState.windowData);
+          renderCenterReadout(appState.windowData);
+        }
       }
+      return data;
     } catch (err) {
-      if (err && err.name === 'AbortError') return;
+      if (err && err.name === 'AbortError') return null;
       appState.predictions = null;
       renderDayPlan();
+      return null;
+    }
+  }
+
+  async function recalculatePredictionsOnDemand() {
+    const btn = dom.recalculatePredictionsBtn;
+    if (btn) {
+      btn.disabled = true;
+      btn.classList.add('is-busy');
+      btn.classList.remove('is-done');
+      btn.textContent = '↻ Berechne…';
+    }
+    try {
+      clearClientCaches();
+      await Promise.all([
+        fetchWindow({ preserveSelection: true, bypassCache: true }),
+        fetchPredictions({ force: true })
+      ]);
+      fetchDays();
+      if (btn) {
+        btn.classList.remove('is-busy');
+        btn.classList.add('is-done');
+        btn.textContent = '✓ Neu berechnet';
+        setTimeout(() => {
+          btn.classList.remove('is-done');
+          btn.textContent = '↻ Neu berechnen';
+        }, 1800);
+      }
+    } catch (err) {
+      if (btn) {
+        btn.classList.remove('is-busy');
+        btn.textContent = '↻ Neu berechnen';
+      }
+    } finally {
+      if (btn) {
+        btn.disabled = false;
+      }
     }
   }
 
@@ -847,17 +917,84 @@
   // Tagesplan & Prognose Card (v0.2.0 + v0.3.2 Dynamic & AI Profile)
   // =========================================================================
 
+  function renderSleepCycleBanner(container, sc, { showWhenAwake = false } = {}) {
+    if (!container) return;
+    if (!sc || (!sc.is_sleeping_with_sock && !showWhenAwake)) {
+      container.classList.add('hidden');
+      container.innerHTML = '';
+      return;
+    }
+
+    if (!sc.is_sleeping_with_sock) {
+      if (sc.avg_deep_min == null && sc.avg_light_min == null) {
+        container.classList.add('hidden');
+        container.innerHTML = '';
+        return;
+      }
+      container.classList.remove('hidden');
+      const dTxt = sc.avg_deep_min != null ? `${Math.round(sc.avg_deep_min)} Min.` : '--';
+      const lTxt = sc.avg_light_min != null ? `${Math.round(sc.avg_light_min)} Min.` : '--';
+      const cTxt = sc.avg_cycle_min != null ? `${Math.round(sc.avg_cycle_min)} Min.` : '--';
+      container.innerHTML = `
+        <div class="cycle-banner-top">
+          <span class="cycle-banner-title">🔄 Schlafzyklen-Durchschnitt</span>
+          <span class="cycle-step-chip mono">Zyklus ~${cTxt}</span>
+        </div>
+        <div class="cycle-banner-meta">
+          Ø Tiefschlaf: <strong class="mono">${dTxt}</strong> · Ø Leichtschlaf: <strong class="mono">${lTxt}</strong>
+          (Schläft aktuell nicht mit Socke)
+        </div>
+      `;
+      return;
+    }
+
+    const risk = sc.wake_risk || 'low';
+    const riskCls = risk === 'high' ? 'cycle-risk-high' : (risk === 'medium' ? 'cycle-risk-medium' : 'cycle-risk-low');
+    const rem = sc.next_transition_in_min;
+    const remTxt = rem != null
+      ? (rem <= 0 ? 'jetzt fällig' : `in ${Math.round(rem)} Min.`)
+      : '--';
+    const nextAtTxt = sc.next_transition_at ? formatTimeHHMM(sc.next_transition_at) : '--:--';
+    const curLabel = escapeHtml(sc.current_phase_label || 'Schlaf');
+    const nextLabel = escapeHtml(sc.next_phase_label || 'Phasenwechsel');
+    const elapsedTxt = sc.current_phase_elapsed_min != null ? `${Math.round(sc.current_phase_elapsed_min)} Min.` : '--';
+    const expTxt = sc.expected_phase_duration_min != null ? `${Math.round(sc.expected_phase_duration_min)} Min.` : '--';
+
+    const stepsHtml = Array.isArray(sc.upcoming_transitions) && sc.upcoming_transitions.length
+      ? `<div class="cycle-upcoming-row">${sc.upcoming_transitions.map((t) => {
+          const at = formatTimeHHMM(t.at);
+          const toLbl = t.to_phase === 'light' ? 'Leichtschlaf' : 'Tiefschlaf';
+          return `<span class="cycle-step-chip mono">ca. ${at} → ${toLbl}</span>`;
+        }).join('')}</div>`
+      : '';
+
+    container.classList.remove('hidden');
+    container.innerHTML = `
+      <div class="cycle-banner-top">
+        <span class="cycle-banner-title">🔄 Aktuell: ${curLabel} (${elapsedTxt} / ~${expTxt})</span>
+        <span class="cycle-risk-pill ${riskCls}">Aufwachrisiko: ${escapeHtml(sc.wake_risk_label || risk)}</span>
+      </div>
+      <div class="cycle-banner-meta">
+        Nächster Phasenwechsel zu <strong>${nextLabel}</strong>: <strong class="mono">ca. ${nextAtTxt} Uhr (${remTxt})</strong>
+      </div>
+      ${stepsHtml}
+    `;
+  }
+
   function renderDayPlan() {
     const pred = appState.predictions;
     if (!pred) {
       dom.dayplanWakeBadge.classList.add('hidden');
       dom.dayplanSourceMeta.textContent = '';
       if (dom.dayplanAiBanner) dom.dayplanAiBanner.classList.add('hidden');
+      if (dom.dayplanCycleBanner) dom.dayplanCycleBanner.classList.add('hidden');
       dom.napTimerBtn.classList.remove('is-running');
       dom.napTimerLabel.textContent = 'Nickerchen starten';
       dom.dayplanTimeline.innerHTML = '<div class="empty-state">Prognose wird vorbereitet…</div>';
       return;
     }
+
+    renderSleepCycleBanner(dom.dayplanCycleBanner, pred.sleep_cycles, { showWhenAwake: false });
 
     // Morning wake badge
     if (pred.morning_wake) {
@@ -1791,6 +1928,29 @@
       if (dom.barAwakeNosock) dom.barAwakeNosock.style.width = '0%';
       dom.barOffline.style.width = '0%';
     }
+
+    // Sleep Cycles (deep & light average durations + live next transition)
+    const winCycles = data.sleep_cycles || {};
+    const predCycles = (appState.predictions && appState.predictions.sleep_cycles) || {};
+    const avgDeep = predCycles.avg_deep_min ?? winCycles.avg_deep_min;
+    const avgLight = predCycles.avg_light_min ?? winCycles.avg_light_min;
+    const avgTotal = predCycles.avg_cycle_min ?? winCycles.avg_cycle_min;
+    const transitions = winCycles.transitions_count;
+
+    if (dom.cycleAvgDeep) dom.cycleAvgDeep.textContent = avgDeep != null ? `${Math.round(avgDeep)} Min.` : '--';
+    if (dom.cycleAvgLight) dom.cycleAvgLight.textContent = avgLight != null ? `${Math.round(avgLight)} Min.` : '--';
+    if (dom.cycleAvgTotal) dom.cycleAvgTotal.textContent = avgTotal != null ? `${Math.round(avgTotal)} Min.` : '--';
+    if (dom.cycleTransitions) dom.cycleTransitions.textContent = transitions != null ? `${transitions}×` : '--';
+    if (dom.cycleSampleMeta) {
+      const dCount = predCycles.deep_sample_count ?? winCycles.deep_phases_count ?? 0;
+      const lCount = predCycles.light_sample_count ?? winCycles.light_phases_count ?? 0;
+      dom.cycleSampleMeta.textContent = (dCount + lCount > 0)
+        ? `${dCount} Tief · ${lCount} Leicht`
+        : 'Tief- & Leichtschlaf';
+    }
+    if (dom.cycleLiveBox) {
+      renderSleepCycleBanner(dom.cycleLiveBox, predCycles, { showWhenAwake: true });
+    }
   }
 
   async function createPhaseOverride(startIso, endIso, targetState = 'light') {
@@ -2178,7 +2338,8 @@
 
   function renderWakeEventsList(data) {
     const wakes = data.wake_events || [];
-    dom.wakeCountBadge.textContent = String(wakes.length);
+    const wakeCount = (data.summary && data.summary.wake_count != null) ? data.summary.wake_count : wakes.length;
+    dom.wakeCountBadge.textContent = String(wakeCount);
     dom.wakeEventsList.innerHTML = '';
 
     const nb = data.night_boundary || {};
@@ -3421,6 +3582,9 @@
     // Nap Modal & Live Timer events
     dom.napTimerBtn.addEventListener('click', handleNapTimerClick);
     dom.addNapBtn.addEventListener('click', () => openNapModal(null));
+    if (dom.recalculatePredictionsBtn) {
+      dom.recalculatePredictionsBtn.addEventListener('click', recalculatePredictionsOnDemand);
+    }
     dom.closeNapBtn.addEventListener('click', closeNapModal);
     dom.cancelNapBtn.addEventListener('click', closeNapModal);
     dom.napModal.addEventListener('click', (ev) => {

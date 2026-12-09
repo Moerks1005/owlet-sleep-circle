@@ -968,6 +968,54 @@ def _build_timeseries(
     return timeseries
 
 
+def compute_sleep_cycle_stats(segments: list[dict[str, Any]]) -> dict[str, Any]:
+    """Analyze sock-monitored deep and light sleep phases and transitions."""
+    sock_sleep_segs = [
+        s
+        for s in segments
+        if s.get("state") in {"deep", "light"}
+        and not s.get("is_manual", False)
+        and s.get("sock_worn", True)
+    ]
+
+    deep_durations = [
+        float(s["duration_min"])
+        for s in sock_sleep_segs
+        if s["state"] == "deep" and float(s.get("duration_min", 0.0)) >= 2.0
+    ]
+    light_durations = [
+        float(s["duration_min"])
+        for s in sock_sleep_segs
+        if s["state"] == "light" and float(s.get("duration_min", 0.0)) >= 2.0
+    ]
+
+    transitions_count = 0
+    for prev, cur in zip(sock_sleep_segs, sock_sleep_segs[1:]):
+        if prev["state"] != cur["state"]:
+            gap_min = float(cur.get("start_offset_min", 0.0)) - float(prev.get("end_offset_min", 0.0))
+            if abs(gap_min) <= 1.0:
+                transitions_count += 1
+
+    avg_deep = round(sum(deep_durations) / len(deep_durations), 1) if deep_durations else None
+    avg_light = round(sum(light_durations) / len(light_durations), 1) if light_durations else None
+    avg_cycle = (
+        round(avg_deep + avg_light, 1)
+        if (avg_deep is not None and avg_light is not None)
+        else None
+    )
+
+    return {
+        "deep_phases_count": len(deep_durations),
+        "light_phases_count": len(light_durations),
+        "avg_deep_min": avg_deep,
+        "avg_light_min": avg_light,
+        "median_deep_min": round(statistics.median(deep_durations), 1) if deep_durations else None,
+        "median_light_min": round(statistics.median(light_durations), 1) if light_durations else None,
+        "avg_cycle_min": avg_cycle,
+        "transitions_count": transitions_count,
+    }
+
+
 def _compute_summary(
     segments: list[dict[str, Any]],
     wake_events: list[dict[str, Any]],
@@ -1003,11 +1051,29 @@ def _compute_summary(
     night_wake_count = sum(1 for w in wake_events if w.get("wake_period") == "night")
     day_wake_count = sum(1 for w in wake_events if w.get("wake_period") == "day")
 
-    # Longest contiguous sleep stretch (deep + light without awake or offline break)
+    # Count contiguous wake phases (so a wake split across night/day or sock/no-sock is 1 phase)
+    wake_phase_count = 0
+    last_wake_end: float | None = None
+    for w in wake_events:
+        w_start = float(w.get("start_offset_min", 0.0))
+        w_end = float(w.get("end_offset_min", w_start))
+        if last_wake_end is None or (w_start - last_wake_end) > 1.0:
+            wake_phase_count += 1
+        last_wake_end = max(last_wake_end, w_end) if last_wake_end is not None else w_end
+
+    # Count contiguous sleep phases (deep + light, sock or manual, merged when touching)
+    sleep_phase_count = 0
+    last_sleep_end: float | None = None
     longest_stretch = 0.0
     current_stretch = 0.0
     for s in segments:
         if s["state"] in {"deep", "light"}:
+            s_start = float(s.get("start_offset_min", 0.0))
+            s_end = float(s.get("end_offset_min", s_start))
+            if float(s.get("duration_min", 0.0)) >= 1.0:
+                if last_sleep_end is None or (s_start - last_sleep_end) > 1.0:
+                    sleep_phase_count += 1
+                last_sleep_end = max(last_sleep_end, s_end) if last_sleep_end is not None else s_end
             current_stretch += s["duration_min"]
             if current_stretch > longest_stretch:
                 longest_stretch = current_stretch
@@ -1027,9 +1093,10 @@ def _compute_summary(
         "night_awake_min": round(night_awake_min, 1),
         "day_awake_min": round(day_awake_min, 1),
         "offline_min": round(offline_min, 1),
-        "wake_count": len(wake_events),
+        "wake_count": wake_phase_count,
         "night_wake_count": night_wake_count,
         "day_wake_count": day_wake_count,
+        "sleep_phase_count": sleep_phase_count,
         "longest_stretch_min": round(longest_stretch, 1),
         "avg_hr": round(sum(valid_hrs) / len(valid_hrs), 1) if valid_hrs else None,
         "avg_spo2": round(sum(valid_spo2s) / len(valid_spo2s), 1) if valid_spo2s else None,
@@ -1164,6 +1231,7 @@ def analyze_readings(
         timeseries = []
 
     summary = _compute_summary(segments=segments, wake_events=wake_events, readings=scoped)
+    sleep_cycles = compute_sleep_cycle_stats(segments)
 
     return {
         "mode": win["mode"],
@@ -1182,6 +1250,7 @@ def analyze_readings(
         "manual_naps": formatted_manual_naps,
         "timeseries": timeseries,
         "summary": summary,
+        "sleep_cycles": sleep_cycles,
     }
 
 

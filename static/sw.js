@@ -1,4 +1,4 @@
-const CACHE_NAME = 'owlet-schlafkreis-v0.2.3';
+const CACHE_NAME = 'owlet-schlafkreis-v0.2.3-icons';
 const STATIC_ASSETS = [
   './',
   './index.html',
@@ -6,6 +6,10 @@ const STATIC_ASSETS = [
   './demo-engine.js',
   './app.js',
   './icon.svg',
+  './icon-192.png',
+  './icon-512.png',
+  './icon-maskable-512.png',
+  './apple-touch-icon.png',
   './manifest.json'
 ];
 
